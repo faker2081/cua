@@ -98,6 +98,7 @@ Use these flags with `cua-driver call <tool>` for faster, lower-token, higher-ac
 - Inline `wait` / `sleep` step inside `run_steps`: `{"tool": "wait", "args": {"ms": 300}}` (0..5000 ms; `{}` defaults to 250 ms).
 - Optional step inside `run_steps`: add `"optional": true` to a step (e.g. dismissing an optional banner) so failure logs and continues instead of aborting the batch.
 - `cua-driver connect --client antigravity [--replace]`: registers or replaces `cua-driver` in `~/.gemini/config/mcp_config.json`.
+- **Cross-machine deploy (fork repo)**: `https://github.com/faker2081/cua` (branch `feat/antigravity-ergonomics`). Clone that branch, build in `libs/cua-driver/rust` with `cargo build --release -p cua-driver --bin cua-driver`, copy the binary onto `PATH`, run `cua-driver connect --client antigravity --replace` (plus `cua-driver autostart enable` on Windows), and verify with `cua-driver doctor`. Note: in non-TTY shell calls, pass `'{}'` (or `< /dev/null`) to no-arg tools so `read_stdin_json()` does not wait on stdin EOF.
 
 ## References
 
