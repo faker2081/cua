@@ -484,7 +484,7 @@ async fn bad_v2_steps_are_rejected_before_anything_runs() {
             json!({"click": {"app": "Demo", "name": "x"}, "timeout_ms": 99999}),
             "timeout_ms",
         ),
-        (json!({"wait": {"app": "Demo"}}), "cannot run in a batch"),
+        (json!({"wait": {"app": "Demo"}}), "unknown field `app`"),
     ] {
         let result = harness
             .run(json!({"steps": [{"press_key": {"key": "a"}}, step.clone()]}))

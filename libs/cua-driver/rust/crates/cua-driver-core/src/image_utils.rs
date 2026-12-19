@@ -697,4 +697,376 @@ mod tests {
         decoder.read_image(&mut decoded).unwrap();
         assert_eq!(decoded, vec![30u8, 20, 10, 40]); // RGBA: R=30, G=20, B=10, A=40
     }
+
+    #[test]
+    fn parses_tree_markdown_som_boxes_accurately() {
+        let md = r#"- frame = "galculator" @(165,164) 333x368
+        - [0] menu "File" [actions=[click]] @(19,12) 39x25
+        - [16] toggle button "1" (description "One") [actions=[click]] @(35,280) 59x34
+        - [5] text "5376" value="5376" [actions=[]] @(165,58) 317x52
+        - [11] text "No bounds here" [actions=[activate]]"#;
+        let boxes = parse_tree_markdown_boxes(md);
+        assert_eq!(boxes.len(), 3);
+        assert_eq!(boxes[0], SomBox { index: 0, x: 0, y: 0, width: 39, height: 25 });
+        assert_eq!(boxes[1], SomBox { index: 16, x: 6, y: 263, width: 59, height: 34 });
+        assert_eq!(boxes[2], SomBox { index: 5, x: 7, y: 32, width: 317, height: 52 });
+    }
+
+    #[test]
+    fn extracts_som_boxes_from_elements_and_nested_observation() {
+        let direct = serde_json::json!({
+            "elements": [
+                {"element_index": 42, "screenshot_frame": {"x": 10, "y": 20, "w": 40, "h": 30}},
+                {"index": 7, "frame": {"x": 5, "y": 6, "width": 12, "height": 14}},
+                {"screenshot_frame": {"x": 1, "y": 2, "w": 20, "h": 20}}
+            ]
+        });
+        assert_eq!(
+            extract_som_boxes_from_structured(&direct),
+            vec![
+                SomBox { index: 42, x: 10, y: 20, width: 40, height: 30 },
+                SomBox { index: 7, x: 5, y: 6, width: 12, height: 14 },
+            ]
+        );
+        let nested = serde_json::json!({
+            "observation": {
+                "state": {
+                    "tree_markdown": "- [14] toggle button \"=\" @(295,300) 59x74"
+                }
+            }
+        });
+        assert_eq!(
+            extract_som_boxes_from_structured(&nested),
+            vec![SomBox { index: 14, x: 266, y: 263, width: 59, height: 74 }]
+        );
+    }
+
+    #[test]
+    fn grid_and_som_overlays_preserve_dimensions_and_modify_pixels() {
+        let base = vec![245u8; 320 * 240 * 4];
+        let png = encode_rgba_to_png(&base, 320, 240).unwrap();
+        let gridded = draw_coordinate_grid_png(&png, 100).unwrap();
+        assert_eq!(png_dimensions(&gridded).unwrap(), (320, 240));
+        assert_ne!(gridded, png);
+
+        let boxes = vec![
+            SomBox { index: 0, x: 10, y: 10, width: 60, height: 28 },
+            SomBox { index: 16, x: 90, y: 80, width: 59, height: 34 },
+        ];
+        let som = draw_som_overlay_png(&gridded, &boxes).unwrap();
+        assert_eq!(png_dimensions(&som).unwrap(), (320, 240));
+        assert_ne!(som, gridded);
+    }
 }
+
+// ── Agent ergonomics: coordinate grid & Set-of-Mark overlays ──────────────
+
+/// Bounding box for one indexed UI control in screenshot pixels (top-left origin).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SomBox {
+    pub index: usize,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+const SOM_PALETTE: [[u8; 3]; 8] = [
+    [255, 59, 48],  // red
+    [0, 122, 255],  // blue
+    [52, 199, 89],  // green
+    [255, 149, 0],  // orange
+    [175, 82, 222], // purple
+    [0, 199, 190],  // teal
+    [255, 45, 85],  // pink
+    [88, 86, 214],  // indigo
+];
+
+/// Compact 5x7 uppercase/digit bitmap font for pure-Rust overlays (zero extra deps).
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        ',' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00110, 0b00100, 0b01000],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
+        '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
+        ']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
+        _ => [0; 7],
+    }
+}
+
+fn blend_px(img: &mut image::RgbaImage, x: i32, y: i32, rgb: [u8; 3], alpha: u8) {
+    if x < 0 || y < 0 {
+        return;
+    }
+    let (ux, uy) = (x as u32, y as u32);
+    if ux >= img.width() || uy >= img.height() {
+        return;
+    }
+    let p = img.get_pixel_mut(ux, uy);
+    let a = alpha as f32 / 255.0;
+    let inv = 1.0 - a;
+    p[0] = (rgb[0] as f32 * a + p[0] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+    p[1] = (rgb[1] as f32 * a + p[1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+    p[2] = (rgb[2] as f32 * a + p[2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+    p[3] = 255;
+}
+
+fn fill_rect_alpha(img: &mut image::RgbaImage, x: i32, y: i32, w: u32, h: u32, rgb: [u8; 3], alpha: u8) {
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = x.saturating_add(w as i32).min(img.width() as i32);
+    let y1 = y.saturating_add(h as i32).min(img.height() as i32);
+    for py in y0..y1 {
+        for px in x0..x1 {
+            blend_px(img, px, py, rgb, alpha);
+        }
+    }
+}
+
+fn draw_rect_outline(
+    img: &mut image::RgbaImage,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    thickness: u32,
+    rgb: [u8; 3],
+    alpha: u8,
+) {
+    if w == 0 || h == 0 || thickness == 0 {
+        return;
+    }
+    let t = thickness as i32;
+    fill_rect_alpha(img, x, y, w, thickness, rgb, alpha);
+    fill_rect_alpha(img, x, y + h as i32 - t, w, thickness, rgb, alpha);
+    fill_rect_alpha(img, x, y, thickness, h, rgb, alpha);
+    fill_rect_alpha(img, x + w as i32 - t, y, thickness, h, rgb, alpha);
+}
+
+fn draw_bitmap_text(img: &mut image::RgbaImage, x: i32, y: i32, text: &str, rgb: [u8; 3]) {
+    let mut cx = x;
+    for ch in text.chars() {
+        let rows = glyph_5x7(ch);
+        for (ry, bits) in rows.iter().enumerate() {
+            for rx in 0..5u8 {
+                if (bits >> (4 - rx)) & 1 == 1 {
+                    blend_px(img, cx + rx as i32, y + ry as i32, rgb, 255);
+                }
+            }
+        }
+        cx += 6;
+    }
+}
+
+fn draw_pill_label(img: &mut image::RgbaImage, x: i32, y: i32, text: &str, bg: [u8; 3], fg: [u8; 3], bg_alpha: u8) {
+    let char_count = text.chars().count() as u32;
+    if char_count == 0 {
+        return;
+    }
+    let tw = char_count * 6 - 1;
+    let pw = tw + 6;
+    let ph = 11u32;
+    let clamped_x = x.clamp(0, (img.width().saturating_sub(pw)) as i32);
+    let clamped_y = y.clamp(0, (img.height().saturating_sub(ph)) as i32);
+    fill_rect_alpha(img, clamped_x, clamped_y, pw, ph, bg, bg_alpha);
+    draw_bitmap_text(img, clamped_x + 3, clamped_y + 2, text, fg);
+}
+
+/// Parse `cua-driver` markdown accessibility tree rows (`- [N] ... @(cx,cy) WxH`)
+/// into top-left screenshot-space [`SomBox`] entries.
+pub fn parse_tree_markdown_boxes(markdown: &str) -> Vec<SomBox> {
+    let mut out = Vec::new();
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        let Some(after_dash) = trimmed.strip_prefix("- [") else {
+            continue;
+        };
+        let Some((idx_str, rest)) = after_dash.split_once(']') else {
+            continue;
+        };
+        let Ok(index) = idx_str.trim().parse::<usize>() else {
+            continue;
+        };
+        let Some(at_pos) = rest.rfind("@(") else {
+            continue;
+        };
+        let tail = &rest[at_pos + 2..];
+        let Some((coords, size_part)) = tail.split_once(')') else {
+            continue;
+        };
+        let Some((cx_s, cy_s)) = coords.split_once(',') else {
+            continue;
+        };
+        let size_tok = size_part.split_whitespace().next().unwrap_or("");
+        let Some((w_s, h_s)) = size_tok.split_once('x') else {
+            continue;
+        };
+        let (Ok(cx), Ok(cy), Ok(w), Ok(h)) = (
+            cx_s.trim().parse::<f64>(),
+            cy_s.trim().parse::<f64>(),
+            w_s.trim().parse::<u32>(),
+            h_s.trim().parse::<u32>(),
+        ) else {
+            continue;
+        };
+        if w == 0 || h == 0 {
+            continue;
+        }
+        let x = (cx - w as f64 / 2.0).round().max(0.0) as i32;
+        let y = (cy - h as f64 / 2.0).round().max(0.0) as i32;
+        out.push(SomBox {
+            index,
+            x,
+            y,
+            width: w,
+            height: h,
+        });
+    }
+    out
+}
+
+/// Extract Set-of-Mark boxes from a `cua-driver` `structuredContent` payload
+/// (supports direct `get_window_state` results and nested `run_steps` `observation.state`).
+pub fn extract_som_boxes_from_structured(structured: &serde_json::Value) -> Vec<SomBox> {
+    let state = structured
+        .pointer("/observation/state")
+        .unwrap_or(structured);
+
+    if let Some(elements) = state.get("elements").and_then(serde_json::Value::as_array) {
+        let mut out = Vec::new();
+        for el in elements {
+            let Some(index) = el
+                .get("element_index")
+                .or_else(|| el.get("index"))
+                .and_then(serde_json::Value::as_u64)
+                .map(|v| v as usize)
+            else {
+                continue;
+            };
+            let frame = el.get("screenshot_frame").or_else(|| el.get("frame"));
+            let Some(frame) = frame else {
+                continue;
+            };
+            let x = frame.get("x").and_then(serde_json::Value::as_f64);
+            let y = frame.get("y").and_then(serde_json::Value::as_f64);
+            let w = frame
+                .get("w")
+                .or_else(|| frame.get("width"))
+                .and_then(serde_json::Value::as_f64);
+            let h = frame
+                .get("h")
+                .or_else(|| frame.get("height"))
+                .and_then(serde_json::Value::as_f64);
+            if let (Some(x), Some(y), Some(w), Some(h)) = (x, y, w, h) {
+                if w > 0.0 && h > 0.0 {
+                    out.push(SomBox {
+                        index,
+                        x: x.round().max(0.0) as i32,
+                        y: y.round().max(0.0) as i32,
+                        width: w.round().max(1.0) as u32,
+                        height: h.round().max(1.0) as u32,
+                    });
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    if let Some(md) = state.get("tree_markdown").and_then(serde_json::Value::as_str) {
+        return parse_tree_markdown_boxes(md);
+    }
+    Vec::new()
+}
+
+/// Draw translucent coordinate grid lines and edge pixel ruler pills onto a PNG.
+pub fn draw_coordinate_grid_png(png_bytes: &[u8], step: u32) -> Result<Vec<u8>> {
+    let mut img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)?.to_rgba8();
+    let (w, h) = (img.width(), img.height());
+    let step = step.max(25);
+    let major = step.saturating_mul(2);
+    let cyan = [0, 212, 255];
+    let bg = [15, 23, 42];
+    let white = [255, 255, 255];
+
+    let mut x = step;
+    while x < w {
+        let alpha = if x % major == 0 { 130 } else { 70 };
+        fill_rect_alpha(&mut img, x as i32, 0, 1, h, cyan, alpha);
+        let label = x.to_string();
+        let half = (label.len() as i32 * 6 + 6) / 2;
+        draw_pill_label(&mut img, x as i32 - half, 2, &label, bg, white, 215);
+        x = x.saturating_add(step);
+    }
+
+    let mut y = step;
+    while y < h {
+        let alpha = if y % major == 0 { 130 } else { 70 };
+        fill_rect_alpha(&mut img, 0, y as i32, w, 1, cyan, alpha);
+        let label = y.to_string();
+        draw_pill_label(&mut img, 2, y as i32 - 5, &label, bg, white, 215);
+        y = y.saturating_add(step);
+    }
+
+    draw_pill_label(&mut img, 0, 0, "0,0", bg, cyan, 230);
+    encode_rgba_to_png(img.as_raw(), w, h)
+}
+
+/// Draw numbered Set-of-Mark bounding boxes matching `<snapshot_id>:N` indices onto a PNG.
+pub fn draw_som_overlay_png(png_bytes: &[u8], boxes: &[SomBox]) -> Result<Vec<u8>> {
+    if boxes.is_empty() {
+        return Ok(png_bytes.to_vec());
+    }
+    let mut img = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)?.to_rgba8();
+    let (w, h) = (img.width(), img.height());
+    let white = [255, 255, 255];
+
+    for b in boxes {
+        let color = SOM_PALETTE[b.index % SOM_PALETTE.len()];
+        fill_rect_alpha(&mut img, b.x, b.y, b.width, b.height, color, 26);
+        draw_rect_outline(&mut img, b.x, b.y, b.width, b.height, 2, color, 230);
+        let tag = b.index.to_string();
+        let badge_y = if b.y >= 12 { b.y - 11 } else { b.y + 1 };
+        draw_pill_label(&mut img, b.x, badge_y, &tag, color, white, 240);
+    }
+
+    encode_rgba_to_png(img.as_raw(), w, h)
+}
+

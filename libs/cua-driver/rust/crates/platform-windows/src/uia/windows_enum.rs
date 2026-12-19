@@ -540,6 +540,10 @@ fn try_invoke_in_window_at_point_unbounded(
         };
         let mut best: Option<(IUIAutomationElement, i64)> = None;
         for i in 0..n {
+            if cancelled.load(Ordering::Acquire) {
+                tracing::debug!(target: "click", "UIA hit-test scan cancelled at {i}/{n}");
+                return Timeout;
+            }
             let elem = match arr.GetElement(i) {
                 Ok(e) => e,
                 Err(_) => return Unavailable,
@@ -724,6 +728,13 @@ fn try_invoke_accelerator_in_window_unbounded(
         let mut matched_failure: Option<String> = None;
 
         for i in 0..count {
+            if cancelled.load(Ordering::Acquire) {
+                tracing::debug!(
+                    target: "uia_windows_enum",
+                    "UIA accelerator scan cancelled at {i}/{count}"
+                );
+                return Ok((false, count as usize));
+            }
             let elem = match arr.GetElement(i) {
                 Ok(e) => e,
                 Err(e) => {
@@ -934,15 +945,18 @@ unsafe fn try_invoke_via_patterns(
 /// name. Returns the parenthesized accelerator string if one is present and
 /// contains a modifier-like token; otherwise `None`.
 fn extract_shortcut_from_name(name: &str) -> Option<String> {
-    let open = name.rfind('(')?;
-    let close = name[open..].find(')')?;
-    let inner = name[open + 1..open + close].trim();
+    let (open_idx, open_ch) = name.rmatch_indices(['(', '（']).next()?;
+    let rest = &name[open_idx + open_ch.len_utf8()..];
+    let close_ch = if open_ch == '(' { ')' } else { '）' };
+    let close_rel = rest.find(close_ch)?;
+    let inner = rest[..close_rel].trim();
     if inner.is_empty() {
         return None;
     }
+    let normalized = inner.replace('＋', "+");
     // Require at least one modifier-like token to avoid matching arbitrary
     // parentheticals (e.g. "(2)" or "(beta)").
-    let has_modifier = inner.split('+').any(|tok| {
+    let has_modifier = normalized.split('+').any(|tok| {
         let t = tok.trim().to_ascii_lowercase();
         matches!(
             t.as_str(),
@@ -950,7 +964,7 @@ fn extract_shortcut_from_name(name: &str) -> Option<String> {
         )
     });
     if has_modifier {
-        Some(inner.to_owned())
+        Some(normalized)
     } else {
         None
     }

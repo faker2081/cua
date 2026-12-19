@@ -137,8 +137,10 @@ pub const MAX_EXPECTS: usize = 4;
 /// Wall-time budget for one batch, waits included. Keeps a batch inside
 /// client call timeouts.
 pub const MAX_BATCH_MS: u64 = 60_000;
+/// Longest inline `wait` / `sleep` step pause inside `run_steps`.
+pub const MAX_WAIT_STEP_MS: u64 = 5_000;
 /// Fields a step object may carry besides one action.
-const STEP_KEYS: &[&str] = &["tool", "args", "wait_for", "expect", "timeout_ms"];
+const STEP_KEYS: &[&str] = &["tool", "args", "wait_for", "expect", "timeout_ms", "optional"];
 const OBSERVE_TOOL: &str = "get_window_state";
 /// Batch-level fields that name the window every step inherits.
 const BATCH_WINDOW_KEYS: &[&str] = &["pid", "window_id", "app", "window"];
@@ -169,7 +171,8 @@ impl Tool for RunStepsTool {
                 one call instead of five. Even a single step plus `observe:{}` replaces an \
                 action call followed by a get_window_state call. \
                 Each step is `{tool, args}` where `tool` is one of click, double_click, \
-                right_click, set_value, type_text, press_key, hotkey, scroll, drag, move_cursor \
+                right_click, set_value, type_text, press_key, hotkey, scroll, drag, move_cursor, \
+                or inline `wait`/`sleep` (`{\"tool\":\"wait\",\"args\":{\"ms\":300}}`, 0..=5000 ms; `{}` defaults to 250 ms), \
                 and `args` are exactly that tool's arguments. `pid` and `window_id` (or `app`/\
                 `window`) on run_steps itself are the default window of every step that names \
                 none. Reads (get_window_state, zoom) do not run between steps: one there is \
@@ -203,9 +206,10 @@ impl Tool for RunStepsTool {
                 `app` once. The first lookup in a window also reads it once for `observe`, so \
                 the end diff shows what the batch changed even in a window you never read. Several matches fail with the candidates listed; add `nth` or a \
                 fuller name.\n\n\
-                WAITS AND CHECKS: a step may add `wait_for` (checked before its action) and \
-                `expect` (one check or up to 4, checked after it); a step may also be only a \
-                check. A check is {role?, name?, text?, gone?, value?, value_contains?, \
+                WAITS AND CHECKS: a step may add `wait_for` (checked before its action), \
+                `expect` (one check or up to 4, checked after it), and `optional: true` \
+                (continue if this step fails, except on time budget exhaustion); a step may also be only a \
+                check or an inline `wait`/`sleep`. A check is {role?, name?, text?, gone?, value?, value_contains?, \
                 enabled?, selected?, app?, window?, timeout_ms?}: `text` matches any row of the \
                 tree, static text included; `gone:true` waits for it to disappear. Checks poll \
                 until they hold or time out (wait_for 5 s, expect 2 s, max 10 s), and a check \
@@ -227,15 +231,16 @@ impl Tool for RunStepsTool {
                         "type": "array",
                         "minItems": 1,
                         "maxItems": MAX_STEPS,
-                        "description": "Ordered actions. Execution stops at the first failing step. Each step is {tool, args}, {tool, <argument fields beside tool>} or {<tool>: args}, plus optional wait_for / expect / timeout_ms; a step may also be only a wait_for or expect check.",
+                        "description": "Ordered actions. Execution stops at the first failing non-optional step. Each step is {tool, args}, {tool, <argument fields beside tool>} or {<tool>: args}, plus optional wait_for / expect / timeout_ms / optional; a step may also be an inline wait/sleep ({tool:\"wait\", args:{ms:300}}) or only a wait_for/expect check.",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "tool": { "type": "string", "enum": BATCHABLE_TOOLS, "description": "Action tool to run." },
-                                "args": { "type": "object", "description": "Arguments for that tool, as in a direct call, optionally with role/name/nth/app/window to name the target instead of pid/window_id/element_token." },
+                                "tool": { "type": "string", "enum": BATCHABLE_TOOLS, "description": "Action tool to run, or `wait`/`sleep`." },
+                                "args": { "type": "object", "description": "Arguments for that tool, as in a direct call, optionally with role/name/nth/app/window to name the target instead of pid/window_id/element_token. For `wait`/`sleep`: {ms?: 0..5000} (or {duration_ms?}; `{}` defaults to 250 ms)." },
                                 "wait_for": { "type": "object", "description": "Check that must hold before the action: {role?, name?, text?, gone?, app?, window?, timeout_ms?}. Default timeout 5000 ms." },
                                 "expect": { "type": "array", "maxItems": 4, "items": {"type": "object"}, "description": "Up to 4 checks that must hold after the action: {role?, name?, text?, gone?, value?, value_contains?, enabled?, selected?, app?, window?, timeout_ms?}. Default timeout 2000 ms." },
-                                "timeout_ms": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "How long a named target may take to appear. Default 3000." }
+                                "timeout_ms": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "How long a named target may take to appear. Default 3000." },
+                                "optional": { "type": "boolean", "description": "If true, a failure in this step (other than batch time budget exhaustion) is recorded with continued:true and the batch proceeds to the next step." }
                             },
                             "additionalProperties": true
                         }
@@ -317,8 +322,10 @@ struct Action {
 
 struct Step {
     action: Option<Action>,
+    wait_ms: Option<u64>,
     wait_for: Option<Check>,
     expect: Vec<Check>,
+    optional: bool,
     /// A read-only tool placed between actions. It cannot change what later
     /// steps do, so it is skipped (with a note) instead of failing the batch.
     skipped_read: Option<&'static str>,
@@ -326,11 +333,12 @@ struct Step {
 
 impl Step {
     fn label(&self) -> &'static str {
-        match (&self.action, self.skipped_read) {
-            (Some(action), _) => action.tool,
-            (None, Some(read)) => read,
-            (None, None) if self.wait_for.is_some() => "wait_for",
-            (None, None) => "expect",
+        match (&self.action, self.wait_ms, self.skipped_read) {
+            (Some(action), _, _) => action.tool,
+            (None, Some(_), _) => "wait",
+            (None, None, Some(read)) => read,
+            (None, None, None) if self.wait_for.is_some() => "wait_for",
+            (None, None, None) => "expect",
         }
     }
 }
@@ -532,8 +540,10 @@ impl Plan {
                 }
                 steps.push(Step {
                     action: None,
+                    wait_ms: None,
                     wait_for: None,
                     expect: Vec::new(),
+                    optional: false,
                     skipped_read: Some(tool),
                 });
                 continue;
@@ -664,11 +674,14 @@ impl Plan {
         // even without `observe`, so the caller can act without another read.
         let mut recovery: Option<Recovery> = None;
 
+        let deadline = started + Duration::from_millis(MAX_BATCH_MS);
         for (index, step) in self.steps.into_iter().enumerate() {
             if index > 0 && !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
             }
-            let outcome = if started.elapsed() >= Duration::from_millis(MAX_BATCH_MS) {
+            let step_optional = step.optional;
+            let budget_hit = started.elapsed() >= Duration::from_millis(MAX_BATCH_MS);
+            let mut outcome = if budget_hit {
                 failure(
                     index,
                     step.label(),
@@ -698,11 +711,25 @@ impl Plan {
                         &mut context,
                         &mut last_window,
                         self.foreground_fallback,
+                        deadline,
                     ),
                 )
                 .await
             };
             if !outcome.ok {
+                let is_budget = outcome
+                    .report
+                    .get("phase")
+                    .and_then(Value::as_str)
+                    == Some("time_budget");
+                if step_optional && !budget_hit && !is_budget {
+                    outcome.report["optional"] = json!(true);
+                    outcome.report["continued"] = json!(true);
+                    outcome.line.push_str(" [optional failed, continued]");
+                    lines.push(outcome.line);
+                    reports.push(outcome.report);
+                    continue;
+                }
                 recovery = Recovery::after(&outcome.report, last_window.as_ref());
                 if let Some(Recovery { window, .. }) = &recovery {
                     last_window = Some(window.clone());
@@ -845,6 +872,7 @@ async fn run_step(
     context: &mut WindowSpec,
     last_window: &mut Option<Window>,
     foreground_fallback: bool,
+    deadline: Instant,
 ) -> StepOutcome {
     let label = step.label();
     let step_has_no_action = step.action.is_none();
@@ -863,6 +891,31 @@ async fn run_step(
             report,
             ok: true,
         };
+    }
+
+    if let Some(wait_ms) = step.wait_ms {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return failure(
+                index,
+                label,
+                Phase::Budget,
+                "time_budget",
+                format!(
+                    "the batch used its {} s budget before this step",
+                    MAX_BATCH_MS / 1000
+                ),
+                json!({}),
+            );
+        }
+        let actual = Duration::from_millis(wait_ms).min(remaining);
+        tokio::time::sleep(actual).await;
+        let waited_ms = actual.as_millis() as u64;
+        let msg = format!("Waited {waited_ms} ms.");
+        report["ok"] = json!(true);
+        report["waited_ms"] = json!(waited_ms);
+        report["message"] = json!(msg);
+        notes.push(msg);
     }
 
     if let Some(check) = &step.wait_for {
@@ -1752,6 +1805,13 @@ fn parse_step(
         }
     };
 
+    let optional = match object.get("optional") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(PlanError::step(index, "`optional` must be true or false"));
+        }
+    };
     let find_timeout = match object.get("timeout_ms") {
         None | Some(Value::Null) => locate::DEFAULT_FIND_TIMEOUT_MS,
         Some(value) => value
@@ -1795,30 +1855,86 @@ fn parse_step(
             .map_err(|message| PlanError::step(index, format!("expect: {message}")))?],
     };
 
-    let action = match name {
+    let (wait_ms, action) = match name {
         None => {
             if wait_for.is_none() && expect.is_empty() {
                 return Err(PlanError::step(
                     index,
-                    "empty step: give an action ({tool, args} or {<tool>: args}) or a wait_for/expect check",
+                    "empty step: give an action ({tool, args} or {<tool>: args}), a wait ({tool:\"wait\", args:{ms:300}}), or a wait_for/expect check",
                 ));
             }
-            None
+            (None, None)
         }
-        Some(name) => Some(parse_action(
-            registry,
-            index,
-            name,
-            raw_args,
-            find_timeout,
-            session,
-            inherits_window,
-        )?),
+        Some("wait") | Some("sleep") => {
+            let ms = match raw_args {
+                None | Some(Value::Null) => 250,
+                Some(Value::Number(n)) => n.as_u64().ok_or_else(|| {
+                    PlanError::step(index, "wait: `ms` must be a non-negative integer")
+                })?,
+                Some(Value::Object(map)) => {
+                    if map.is_empty() {
+                        250
+                    } else {
+                        if let Some(bad) = map
+                            .keys()
+                            .find(|k| !matches!(k.as_str(), "ms" | "duration_ms"))
+                        {
+                            return Err(PlanError::step(
+                                index,
+                                format!("wait: unknown field `{bad}`; pass {{\"ms\": 300}} (0..={MAX_WAIT_STEP_MS})"),
+                            ));
+                        }
+                        if map.contains_key("ms") && map.contains_key("duration_ms") {
+                            return Err(PlanError::step(
+                                index,
+                                "wait: pass either `ms` or `duration_ms`, not both",
+                            ));
+                        }
+                        let Some(val) = map.get("ms").or_else(|| map.get("duration_ms")) else {
+                            return Err(PlanError::step(
+                                index,
+                                format!("wait: pass {{\"ms\": 300}} (0..={MAX_WAIT_STEP_MS})"),
+                            ));
+                        };
+                        val.as_u64().ok_or_else(|| {
+                            PlanError::step(index, "wait: `ms` must be a non-negative integer")
+                        })?
+                    }
+                }
+                Some(_) => {
+                    return Err(PlanError::step(
+                        index,
+                        format!("wait: pass {{\"ms\": 300}} (0..={MAX_WAIT_STEP_MS})"),
+                    ))
+                }
+            };
+            if ms > MAX_WAIT_STEP_MS {
+                return Err(PlanError::step(
+                    index,
+                    format!("wait: `ms` must be 0 to {MAX_WAIT_STEP_MS}, got {ms}"),
+                ));
+            }
+            (Some(ms), None)
+        }
+        Some(name) => (
+            None,
+            Some(parse_action(
+                registry,
+                index,
+                name,
+                raw_args,
+                find_timeout,
+                session,
+                inherits_window,
+            )?),
+        ),
     };
     Ok(Step {
         action,
+        wait_ms,
         wait_for,
         expect,
+        optional,
         skipped_read: None,
     })
 }

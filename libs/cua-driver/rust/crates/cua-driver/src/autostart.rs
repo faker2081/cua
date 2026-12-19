@@ -139,6 +139,34 @@ fn classify_task_query(success: bool, exit_code: Option<i32>) -> TaskQueryOutcom
     }
 }
 
+/// Locale-independent check for elevation / access-denied errors from
+/// `Register-ScheduledTask`, with localized Chinese/Japanese fallbacks.
+#[cfg(any(target_os = "windows", test))]
+fn looks_like_access_denied_stderr(stderr: &str) -> bool {
+    let stderr_lower = stderr.to_lowercase();
+    stderr_lower.contains("0x80070005")
+        || stderr_lower.contains("permissiondenied")
+        || stderr_lower.contains("unauthorizedaccessexception")
+        || stderr_lower.contains("access is denied")
+        || stderr_lower.contains("permission")
+        || stderr_lower.contains("requires elevation")
+        || stderr_lower.contains("拒绝访问")
+        || stderr_lower.contains("アクセスが拒否されました")
+}
+
+/// Decide whether a non-zero `schtasks /Delete` means the task is already gone.
+/// Prefer the locale-independent `/HRESULT` probe when available.
+#[cfg(any(target_os = "windows", test))]
+fn delete_failure_is_absent(query_outcome: Option<TaskQueryOutcome>, combined_output: &str) -> bool {
+    if let Some(outcome) = query_outcome {
+        return outcome == TaskQueryOutcome::NotRegistered;
+    }
+    let combined = combined_output.to_lowercase();
+    combined.contains("does not exist")
+        || combined.contains("cannot find the file specified")
+        || combined.contains("the system cannot find")
+}
+
 // ── Public API ────────────────────────────────────────────────────────────
 
 /// Register the platform-native autostart entry for `cua-driver serve`.
@@ -339,7 +367,13 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
 # unregister first: if the new registration then failed (for example as
 # SYSTEM or without elevation), the machine would be left with no task
 # (#4090). A failed replacement keeps the existing task.
-Register-ScheduledTask -Force -TaskName $env:CUA_DRIVER_AS_TASK -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description "${env:CUA_DRIVER_AS_CLI}: serve daemon, auto-start at interactive logon, RunLevel=Highest for UWP/AppContainer support" | Out-Null
+try {
+    Register-ScheduledTask -Force -TaskName $env:CUA_DRIVER_AS_TASK -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description "${env:CUA_DRIVER_AS_CLI}: serve daemon, auto-start at interactive logon, RunLevel=Highest for UWP/AppContainer support" -ErrorAction Stop | Out-Null
+} catch {
+    $hr = $_.Exception.HResult -band 0xFFFFFFFF
+    [Console]::Error.WriteLine(("HRESULT=0x{0:X8} FQID={1} {2}" -f $hr, $_.FullyQualifiedErrorId, $_.Exception.Message))
+    exit 1
+}
 
 # The uiAccess worker (`cua-driver-uia.exe`) has no public client route and is
 # not started by this task. The High-IL daemon is the supported path for
@@ -365,11 +399,7 @@ Register-ScheduledTask -Force -TaskName $env:CUA_DRIVER_AS_TASK -Action $action 
         }
 
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let stderr_lower = stderr.to_lowercase();
-        let looks_like_access_denied = stderr_lower.contains("access is denied")
-            || stderr_lower.contains("0x80070005")
-            || stderr_lower.contains("permission")
-            || stderr_lower.contains("requires elevation");
+        let looks_like_access_denied = looks_like_access_denied_stderr(&stderr);
 
         if !looks_like_access_denied {
             return Err(anyhow!(
@@ -518,11 +548,9 @@ Register-ScheduledTask -Force -TaskName $env:CUA_DRIVER_AS_TASK -Action $action 
         }
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
-        let combined = format!("{stdout}{stderr}").to_lowercase();
-        if combined.contains("does not exist")
-            || combined.contains("cannot find the file specified")
-            || combined.contains("the system cannot find")
-        {
+        let combined = format!("{stdout}{stderr}");
+        let query_outcome = query_task().ok().map(|q| q.outcome);
+        if delete_failure_is_absent(query_outcome, &combined) {
             return Ok(());
         }
         Err(anyhow!(
@@ -923,5 +951,33 @@ mod tests {
             TaskQueryOutcome::Unknown
         );
         assert_eq!(classify_task_query(false, None), TaskQueryOutcome::Unknown);
+    }
+
+    #[test]
+    fn cjk_access_denied_and_absent_delete_helpers() {
+        assert!(looks_like_access_denied_stderr(
+            "HRESULT=0x80070005 FQID=PermissionDenied,Register-ScheduledTask 拒绝访问。"
+        ));
+        assert!(looks_like_access_denied_stderr(
+            "アクセスが拒否されました。"
+        ));
+        assert!(!looks_like_access_denied_stderr("HRESULT=0x80070002 not found"));
+
+        assert!(delete_failure_is_absent(
+            Some(TaskQueryOutcome::NotRegistered),
+            "错误: 系统找不到指定的文件。"
+        ));
+        assert!(!delete_failure_is_absent(
+            Some(TaskQueryOutcome::PermissionDenied),
+            "does not exist"
+        ));
+        assert!(!delete_failure_is_absent(
+            Some(TaskQueryOutcome::Unknown),
+            "cannot find the file specified"
+        ));
+        assert!(delete_failure_is_absent(
+            None,
+            "ERROR: The system cannot find the file specified."
+        ));
     }
 }

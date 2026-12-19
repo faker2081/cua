@@ -591,8 +591,9 @@ fn dispatch() -> i32 {
             screenshot_out_file,
             text,
             socket,
+            opts,
         } => {
-            cli::run_call(&tool, json_args, screenshot_out_file, text, socket);
+            cli::run_call(&tool, json_args, screenshot_out_file, text, socket, opts);
         }
         cli::Command::Serve {
             socket,

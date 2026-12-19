@@ -2,31 +2,8 @@
 name: cua-driver
 description: Drive a native GUI app (macOS, Windows, Linux) via the cua-driver CLI (default) or MCP server; snapshot its accessibility tree, act through snapshot-bound element tokens, native menu paths, exact window geometry, or pixel coordinates, and verify from fresh state. Use when the user asks you to operate, drive, automate, or perform a GUI task in a real application on the host.
 metadata:
-  version: 0.77.2 # x-release-please-version
-  openclaw:
-    requires:
-      bins:
-        - cua-driver
-    envVars:
-      - name: CUA_DRIVER_EMBEDDED
-        required: false
-        description: Set to 1 when a macOS host app launches the driver in embedded mode.
-      - name: CUA_DRIVER_HOST_BUNDLE_ID
-        required: false
-        description: Bundle identifier of the macOS host app in embedded mode.
-      - name: CUA_DRIVER_PATH
-        required: false
-        description: Optional path to a cua-driver binary used by an embedding host.
-      - name: CUA_DRIVER_RS_ENABLE_WAYLAND
-        required: false
-        description: Set to 1 to enable the native Wayland backend.
-      - name: CUA_DRIVER_RS_MCP_HTTP_PORT
-        required: false
-        description: Optional port for the local MCP HTTP endpoint.
-      - name: CUA_DRIVER_RS_MCP_HTTP_TOKEN
-        required: false
-        description: Required host-generated bearer token when the local MCP HTTP endpoint is enabled.
-    homepage: https://cua.ai/docs/cua-driver
+  version: "0.77.2" # x-release-please-version
+  homepage: "https://cua.ai/docs/cua-driver"
 ---
 
 # cua-driver
@@ -106,6 +83,21 @@ Check the installed version and advertised schema before using unfamiliar parame
 | Text did not visibly change                               | Reobserve before retrying; [text and value semantics](WORKFLOW.md#act-once)                                                                                         |
 | Browser setup, binding, or ref refused                    | [Browser recovery](BROWSER.md#recovery-rules)                                                                                                                       |
 | Any refusal, `unverifiable` or `suspected_noop`           | Read `hint` and make `next_call`; [Refusals and hints](WORKFLOW.md#refusals-and-hints)                                                                              |
+
+## Agent ergonomics CLI flags (fork enhancements)
+
+Use these flags with `cua-driver call <tool>` for faster, lower-token, higher-accuracy runs:
+
+- `--auto-serve`: automatically starts `cua-driver serve` in the background if not yet running (also enabled via `CUA_DRIVER_AUTO_SERVE=1`).
+- `--session <label>`: injects `"session": "<label>"` into tool args when omitted (also via `CUA_DRIVER_SESSION`).
+- `--screenshot-out-file <path>`: works directly on `run_steps` (auto-requests `observe.include_screenshot: true`) as well as read tools, auto-creates parent directories, and reports `"screenshot_out_file"` in stdout JSON.
+- `--grid` / `--grid-step <px>`: overlays a pixel ruler grid (default 100 px) onto `--screenshot-out-file`.
+- `--som`: overlays numbered Set-of-Mark bounding boxes matching `<snapshot_id>:N` indices onto `--screenshot-out-file`.
+- `--compact`: outputs single-line JSON with noisy diagnostic keys stripped.
+- `--no-base64`: suppresses raw `screenshot_png_b64` blobs from stdout JSON when no output file is passed.
+- Inline `wait` / `sleep` step inside `run_steps`: `{"tool": "wait", "args": {"ms": 300}}` (0..5000 ms; `{}` defaults to 250 ms).
+- Optional step inside `run_steps`: add `"optional": true` to a step (e.g. dismissing an optional banner) so failure logs and continues instead of aborting the batch.
+- `cua-driver connect --client antigravity [--replace]`: registers or replaces `cua-driver` in `~/.gemini/config/mcp_config.json`.
 
 ## References
 

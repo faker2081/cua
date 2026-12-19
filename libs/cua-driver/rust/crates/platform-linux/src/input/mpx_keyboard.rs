@@ -763,7 +763,9 @@ fn deliver(
         // The raw event proves the server consumed the transition; give the
         // toolkit a beat to translate it under any temporary remap before the
         // keymap is restored.
-        sleep(borrowed.idle_left().max(Duration::from_millis(30)));
+        if !borrowed.is_empty() {
+            sleep(borrowed.idle_left().max(Duration::from_millis(30)));
+        }
         let _ = keymap_conn.get_input_focus()?.reply();
         let virtual_focus_held = xi_get_focus(display, ids.keyboard_id) == Some(window);
         let core_focus_unchanged = core_focus(display) == core_before;

@@ -1004,3 +1004,86 @@ fn a_refused_step_line_names_the_structured_reason() {
     assert_eq!(super::refusal_reason_note(Some(&json!({"code": "x"}))), "");
     assert_eq!(super::refusal_reason_note(None), "");
 }
+
+#[tokio::test]
+async fn inline_wait_and_sleep_steps_pause_without_needing_window() {
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({
+            "steps": [
+                {"tool": "wait", "args": {"ms": 15}},
+                {"sleep": {"ms": 10}}
+            ]
+        }))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    let sc = result.structured_content.unwrap();
+    assert_eq!(sc["ok"], true);
+    assert_eq!(sc["executed"], 2);
+    assert_eq!(sc["steps"][0]["tool"], "wait");
+    assert_eq!(sc["steps"][0]["waited_ms"], 15);
+    assert_eq!(sc["steps"][1]["waited_ms"], 10);
+}
+
+#[tokio::test]
+async fn inline_wait_step_rejects_excessive_duration() {
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({
+            "steps": [{"tool": "wait", "args": {"ms": 9999}}]
+        }))
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    assert!(text(&result).contains("0 to 5000"), "{}", text(&result));
+}
+
+#[tokio::test]
+async fn optional_step_failure_continues_batch() {
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({
+            "pid": 42,
+            "window_id": 9,
+            "steps": [
+                {"tool": "click", "args": {"role": "button", "name": "MissingBanner"}, "optional": true, "timeout_ms": 0},
+                {"tool": "press_key", "args": {"key": "return"}}
+            ]
+        }))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    let sc = result.structured_content.unwrap();
+    assert_eq!(sc["ok"], true);
+    assert_eq!(sc["executed"], 2);
+    assert!(sc["failed_step"].is_null());
+    assert_eq!(sc["steps"][0]["ok"], false);
+    assert_eq!(sc["steps"][0]["optional"], true);
+    assert_eq!(sc["steps"][0]["continued"], true);
+    assert_eq!(sc["steps"][1]["ok"], true);
+}
+
+#[tokio::test]
+async fn wait_step_accepts_empty_object_and_rejects_ambiguous_ms_fields() {
+    let harness = Harness::new();
+    let empty_ok = harness
+        .run(json!({
+            "steps": [{"wait": {}}]
+        }))
+        .await;
+    assert_ne!(empty_ok.is_error, Some(true), "{}", text(&empty_ok));
+    let sc = empty_ok.structured_content.unwrap();
+    assert_eq!(sc["steps"][0]["waited_ms"], 250);
+
+    let both_err = harness
+        .run(json!({
+            "steps": [{"wait": {"ms": 10, "duration_ms": 20}}]
+        }))
+        .await;
+    assert_eq!(both_err.is_error, Some(true));
+    assert!(
+        text(&both_err).contains("not both"),
+        "{}",
+        text(&both_err)
+    );
+}
+
+

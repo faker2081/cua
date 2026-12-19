@@ -12,10 +12,39 @@
 
 use cua_driver_contract::WindowObservation;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 /// Hard cap on `observations` rows in one response.
 pub const MAX_OBSERVATIONS: usize = 500;
+
+/// Fold full-width CJK space/ASCII/punctuation (`U+3000`, `U+FF01..=U+FF5E`)
+/// to ASCII and lowercase text, borrowing without allocation on the common
+/// already-normalized fast path.
+fn normalize_query_text(s: &str) -> Cow<'_, str> {
+    let needs_norm = s
+        .chars()
+        .any(|c| c.is_uppercase() || matches!(c, '\u{3000}' | '\u{FF01}'..='\u{FF5E}'));
+    if !needs_norm {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\u{3000}' => out.push(' '),
+            '\u{FF01}'..='\u{FF5E}' => {
+                let ascii = (c as u32 - 0xFEE0) as u8 as char;
+                out.push(ascii.to_ascii_lowercase());
+            }
+            _ => {
+                for lc in c.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    Cow::Owned(out)
+}
 
 /// Publish a walk's display-only rows as `observations`.
 ///
@@ -63,7 +92,7 @@ pub struct Query(Vec<String>);
 
 impl Query {
     pub fn parse(query: &str) -> Self {
-        let lower = query.to_lowercase();
+        let lower = normalize_query_text(query).into_owned();
         let alternatives: Vec<String> = lower
             .split('|')
             .map(str::trim)
@@ -84,9 +113,9 @@ impl Query {
         row.lines().any(|line| self.matches(line))
     }
 
-    /// Whether `line` contains any alternative, ignoring case.
+    /// Whether `line` contains any alternative, ignoring case and full-width ASCII variants.
     pub fn matches(&self, line: &str) -> bool {
-        let line = line.to_lowercase();
+        let line = normalize_query_text(line);
         self.0.iter().any(|alt| line.contains(alt.as_str()))
     }
 }
@@ -456,5 +485,21 @@ mod tests {
             project_elements_for_query(elements.clone(), None, ""),
             elements
         );
+    }
+
+    #[test]
+    fn fullwidth_folding_and_zero_alloc_fast_path() {
+        assert!(matches!(
+            normalize_query_text("确定 button 123"),
+            Cow::Borrowed(_)
+        ));
+        assert!(Query::parse("(确定)").matches("按钮 （确定）"));
+        assert!(Query::parse("123").matches("编号 １２３"));
+        assert!(Query::parse("save").matches("Ｓａｖｅ"));
+        assert!(Query::parse("文件:打开").matches("菜单 文件：打开"));
+        let alt = Query::parse("确定｜取消");
+        assert!(alt.matches("确定"));
+        assert!(alt.matches("取消"));
+        assert!(!alt.matches("返回"));
     }
 }

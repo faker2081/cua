@@ -18,6 +18,18 @@
 
 use std::process;
 
+/// Agent-ergonomics options for `cua-driver call` (fork enhancements).
+#[derive(Debug, Clone, Default)]
+pub struct CallOptions {
+    pub session: Option<String>,
+    pub auto_serve: bool,
+    pub grid: bool,
+    pub grid_step: u32,
+    pub som: bool,
+    pub compact: bool,
+    pub no_base64: bool,
+}
+
 /// Which CLI command was requested.
 pub enum Command {
     Mcp {
@@ -53,6 +65,9 @@ pub enum Command {
         /// semantics for `serve` / `status` / `stop`). Defaults to
         /// `serve::default_socket_path()` when None.
         socket: Option<String>,
+        /// Agent-ergonomics fork options (`--session`, `--auto-serve`, `--grid`,
+        /// `--grid-step`, `--som`, `--compact`, `--no-base64`).
+        opts: CallOptions,
     },
     /// `cua-driver connect`: connect Claude Code, Codex, Cursor and Factory Droid.
     Connect {
@@ -258,6 +273,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--dwell-ms",
     "--idle-hide-ms",
     "--screenshot-out-file",
+    "--grid-step",
     "--client",
     "--socket",
     "--permission-mode",
@@ -952,6 +968,12 @@ pub fn parse_command() -> Command {
     let mcp_client = flag_value(&args, "--client");
     let socket = flag_value(&args, "--socket");
     let approval_session = flag_value(&args, "--session");
+    let env_auto_serve = std::env::var("CUA_DRIVER_AUTO_SERVE")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let env_session = std::env::var("CUA_DRIVER_SESSION")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
     let grants = flag_values(&args, "--grant");
 
     // `--embedded` / `--host-bundle-id` export to the environment rather
@@ -1004,6 +1026,29 @@ pub fn parse_command() -> Command {
         eprintln!("{error}");
         process::exit(64);
     }
+
+    let parse_call_opts = || -> CallOptions {
+        let grid_step_raw = flag_value(&args, "--grid-step");
+        let grid_step = match grid_step_raw.as_deref() {
+            Some(raw) => match raw.parse::<u32>() {
+                Ok(v) if v >= 25 => v,
+                _ => {
+                    eprintln!("error: --grid-step must be an integer >= 25, got '{raw}'");
+                    process::exit(64);
+                }
+            },
+            None => 100,
+        };
+        CallOptions {
+            session: approval_session.clone().or_else(|| env_session.clone()),
+            auto_serve: args.iter().any(|a| a == "--auto-serve") || env_auto_serve,
+            grid: args.iter().any(|a| a == "--grid") || grid_step_raw.is_some(),
+            grid_step,
+            som: args.iter().any(|a| a == "--som"),
+            compact: args.iter().any(|a| a == "--compact"),
+            no_base64: args.iter().any(|a| a == "--no-base64"),
+        }
+    };
 
     let mut pos = positionals.into_iter();
     match pos.next() {
@@ -1238,6 +1283,7 @@ pub fn parse_command() -> Command {
                 screenshot_out_file,
                 text: text_output,
                 socket: socket.clone(),
+                opts: parse_call_opts(),
             }
         }
         Some("telemetry") => match pos.next() {
@@ -1336,6 +1382,7 @@ pub fn parse_command() -> Command {
                     screenshot_out_file,
                     text: text_output,
                     socket: socket.clone(),
+                    opts: parse_call_opts(),
                 },
                 Err(message) => {
                     eprintln!("error: {message}");
@@ -1380,6 +1427,7 @@ pub fn parse_command() -> Command {
                 screenshot_out_file,
                 text: text_output,
                 socket: socket.clone(),
+                opts: parse_call_opts(),
             }
         }
     }
@@ -2482,14 +2530,21 @@ pub fn build_manifest() -> serde_json::Value {
               "args": [
                   { "name": "tool", "type": "positional-string", "description": "Tool name." },
                   { "name": "json-args", "type": "positional-json", "description": "Tool input JSON (or read from stdin)." },
-                  { "name": "--screenshot-out-file", "type": "string", "description": "Write image content to this path instead of emitting base64." },
+                  { "name": "--screenshot-out-file", "type": "string", "description": "Write image content to this path instead of emitting base64 (auto-enables observe.include_screenshot on run_steps)." },
+                  { "name": "--session", "type": "string", "description": "Inject session label into tool args when absent (fallback: CUA_DRIVER_SESSION)." },
+                  { "name": "--auto-serve", "type": "flag", "description": "Auto-start cua-driver serve if not running (fallback: CUA_DRIVER_AUTO_SERVE=1)." },
+                  { "name": "--grid", "type": "flag", "description": "Overlay a coordinate ruler grid onto --screenshot-out-file." },
+                  { "name": "--grid-step", "type": "string", "description": "Pixel spacing for --grid (default 100, min 25)." },
+                  { "name": "--som", "type": "flag", "description": "Overlay Set-of-Mark [N] bounding boxes onto --screenshot-out-file." },
+                  { "name": "--compact", "type": "flag", "description": "Emit single-line JSON with noisy diagnostic keys stripped." },
+                  { "name": "--no-base64", "type": "flag", "description": "Omit raw screenshot_png_b64 blobs when no --screenshot-out-file is passed." },
                   { "name": "--text", "type": "flag", "description": "Print the result's text content instead of its structured JSON (for tools whose output is text, such as get_guide)." },
                   { "name": "--socket", "type": "string", "description": "Override the required daemon socket path." }
               ] },
             { "name": "connect",
-              "description": "Connect Claude Code, Codex, Cursor and Factory Droid to Cua Driver: add it to each agent that is installed and install the skill pack. Safe to run again.",
+              "description": "Connect Claude Code, Codex, Cursor, Factory Droid and Antigravity to Cua Driver: add it to each agent that is installed and install the skill pack. Safe to run again.",
               "args": [
-                  { "name": "--client", "type": "string", "description": "Connect only this agent (claude, codex, cursor or droid). Repeat for several. Default: every agent found." },
+                  { "name": "--client", "type": "string", "description": "Connect only this agent (claude, codex, cursor, droid or antigravity). Repeat for several. Default: every agent found." },
                   { "name": "--dry-run", "type": "flag", "description": "Show what would be connected without changing anything." },
                   { "name": "--replace", "type": "flag", "description": "Switch an agent that uses another Cua Driver, such as the one inside Cua Spaces, to this one." },
                   { "name": "--json", "type": "flag", "description": "Emit machine-readable output." }
@@ -3076,29 +3131,141 @@ fn shell_argument(value: &str) -> String {
     }
 }
 
+/// Inject `--session` (or `CUA_DRIVER_SESSION`) when tool args omit `"session"`.
+pub fn apply_call_session(args: &mut serde_json::Value, session: Option<&str>) {
+    let Some(label) = session.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Some(map) = args.as_object_mut() else {
+        return;
+    };
+    let missing = match map.get("session").and_then(serde_json::Value::as_str) {
+        None => true,
+        Some(s) => s.trim().is_empty(),
+    };
+    if missing {
+        map.insert("session".into(), serde_json::Value::String(label.to_owned()));
+    }
+}
+
+/// Ensure `--screenshot-out-file` automatically requests an image on `run_steps`
+/// and standard state-read tools when the caller did not disable screenshots.
+/// When `som` is true on `run_steps`, also request a full tree (`since: null`)
+/// so overlay boxes can be drawn for every control instead of only diff rows.
+pub fn prepare_args_for_screenshot_out(tool: &str, args: &mut serde_json::Value, som: bool) {
+    let Some(map) = args.as_object_mut() else {
+        return;
+    };
+    if tool == "run_steps" {
+        match map.get_mut("observe") {
+            None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(true)) => {
+                let mut obs = serde_json::Map::new();
+                obs.insert("include_screenshot".into(), serde_json::Value::Bool(true));
+                if som {
+                    obs.insert("since".into(), serde_json::Value::Null);
+                }
+                map.insert("observe".into(), serde_json::Value::Object(obs));
+            }
+            Some(serde_json::Value::Object(obs)) => {
+                obs.entry("include_screenshot")
+                    .or_insert(serde_json::Value::Bool(true));
+                if som {
+                    obs.entry("since").or_insert(serde_json::Value::Null);
+                }
+            }
+            _ => {}
+        }
+    } else if matches!(
+        tool,
+        "get_window_state" | "get_desktop_state" | "get_browser_state"
+    ) {
+        map.entry("include_screenshot")
+            .or_insert(serde_json::Value::Bool(true));
+    }
+}
+
+/// Strip noisy diagnostic metadata fields from top-level and `observation.state`.
+pub fn compact_json_value(value: &mut serde_json::Value) {
+    const DROP_KEYS: &[&str] = &[
+        "timeout_ms",
+        "ui_tree_revision",
+        "tree_markdown_bounds",
+        "bounds_complete",
+        "elements_complete",
+        "screenshot_mime_type",
+        "screenshot_frame_valid",
+    ];
+    if let Some(map) = value.as_object_mut() {
+        for key in DROP_KEYS {
+            map.remove(*key);
+        }
+        if let Some(obs_state) = map
+            .get_mut("observation")
+            .and_then(|o| o.as_object_mut())
+            .and_then(|o| o.get_mut("state"))
+        {
+            compact_json_value(obs_state);
+        }
+    }
+}
+
+fn ensure_daemon_running(socket_path: &str) -> Result<(), String> {
+    if crate::serve::is_daemon_listening(socket_path) {
+        return Ok(());
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("could not locate cua-driver binary: {e}"))?;
+    let mut child = std::process::Command::new(exe)
+        .arg("serve")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to spawn `cua-driver serve`: {e}"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while std::time::Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("`cua-driver serve` exited early with {status}"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if crate::serve::is_daemon_listening(socket_path) {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "spawned `cua-driver serve`, but daemon did not listen on {socket_path} within 6s"
+    ))
+}
+
 pub fn run_call(
     tool: &str,
     json_args: Option<serde_json::Value>,
     screenshot_out_file: Option<String>,
     text_only: bool,
     socket_override: Option<String>,
+    opts: CallOptions,
 ) {
     // One-shot public calls remain service-backed so policy, session state,
     // AppStateEngine caches, and platform identity have one enforcement point.
-    // The Windows UIAccess helper is daemon-internal: routing an untrusted CLI
-    // directly to it would bypass this authorization path.
-    //
-    // When `socket_override` is Some (i.e. caller passed `--socket <path>`),
-    // route directly to that path and skip the platform default. Used by
-    // integration tests to drive a tempfile-socketed daemon.
-    let socket_path = socket_override.unwrap_or_else(crate::serve::default_socket_path);
+    let socket_path = socket_override.clone().unwrap_or_else(crate::serve::default_socket_path);
     if !crate::serve::is_daemon_listening(&socket_path) {
-        eprintln!(
-            "Cua Driver daemon is not running on {socket_path}. \
-             `call` does not start it automatically.\n{}",
-            daemon_start_hint(&socket_path)
-        );
-        process::exit(1);
+        if opts.auto_serve && socket_override.is_none() {
+            if let Err(err) = ensure_daemon_running(&socket_path) {
+                eprintln!("--auto-serve failed: {err}");
+                process::exit(1);
+            }
+        } else {
+            let auto_hint = if socket_override.is_none() {
+                "\nOr pass --auto-serve (or set CUA_DRIVER_AUTO_SERVE=1)."
+            } else {
+                ""
+            };
+            eprintln!(
+                "Cua Driver daemon is not running on {socket_path}. \
+                 `call` does not start it automatically.\n{}{auto_hint}",
+                daemon_start_hint(&socket_path)
+            );
+            process::exit(1);
+        }
     }
     require_compatible_daemon(&socket_path);
 
@@ -3107,14 +3274,14 @@ pub fn run_call(
             .clone()
             .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
         cua_driver_core::tool_args::sanitize_reserved_args(&mut args_for_daemon);
+        apply_call_session(&mut args_for_daemon, opts.session.as_deref());
+        if screenshot_out_file.is_some() {
+            prepare_args_for_screenshot_out(tool, &mut args_for_daemon, opts.som);
+        }
         let named_session = args_for_daemon
             .get("session")
             .and_then(serde_json::Value::as_str)
             .is_some_and(|session| !session.is_empty() && session != "default");
-        // One-shot CLI processes share one daemon-scoped ownership namespace
-        // for explicit public labels. The daemon adds its runtime prefix, so
-        // this cannot attach to another daemon generation or transport kind.
-        // Anonymous calls keep their disposable per-process lease below.
         let transport_session = if named_session {
             "cli-explicit".to_owned()
         } else {
@@ -3124,9 +3291,6 @@ pub fn run_call(
             method: "call".into(),
             name: Some(tool.to_owned()),
             args: Some(args_for_daemon),
-            // Every one-shot call owns one disposable implicit transport
-            // session. The daemon closes all lifecycle state attached to it
-            // synchronously after the response is received.
             session_id: Some(transport_session.clone()),
             observation_origin: Some(crate::serve::ToolObservationOrigin::Direct),
             client_kind: Some(cua_driver_core::daemon::DaemonClientKind::Cli),
@@ -3154,10 +3318,10 @@ pub fn run_call(
                             .get("isError")
                             .and_then(serde_json::Value::as_bool)
                             .unwrap_or(false);
-                        // Walk the content array once: pick up any Image
-                        // payloads (either to write to --screenshot-out-file
-                        // or to merge into structuredContent below).
                         let mut image_b64: Option<(String, String)> = None;
+                        let mut wrote_screenshot: Option<String> = None;
+                        let mut screenshot_write_failed = false;
+                        let mut image_omitted = false;
                         if let Some(content) = result.get("content").and_then(|v| v.as_array()) {
                             for item in content {
                                 if item.get("type").and_then(|v| v.as_str()) == Some("image") {
@@ -3176,27 +3340,105 @@ pub fn run_call(
                                             match base64::engine::general_purpose::STANDARD
                                                 .decode(&b64)
                                             {
-                                                Ok(bytes) => {
-                                                    if let Err(e) = std::fs::write(path, &bytes) {
-                                                        eprintln!("--screenshot-out-file: failed to write {path}: {e}");
+                                                Ok(mut bytes) => {
+                                                    if opts.som {
+                                                        if let Some(structured) = result.get("structuredContent") {
+                                                            let boxes = cua_driver_core::image_utils::extract_som_boxes_from_structured(structured);
+                                                            match cua_driver_core::image_utils::draw_som_overlay_png(&bytes, &boxes) {
+                                                                Ok(updated) => bytes = updated,
+                                                                Err(e) => eprintln!("--som: failed to draw overlay: {e}"),
+                                                            }
+                                                        }
+                                                    }
+                                                    if opts.grid {
+                                                        match cua_driver_core::image_utils::draw_coordinate_grid_png(&bytes, opts.grid_step) {
+                                                            Ok(updated) => bytes = updated,
+                                                            Err(e) => eprintln!("--grid: failed to draw overlay: {e}"),
+                                                        }
+                                                    }
+                                                    let mut dir_ok = true;
+                                                    if let Some(parent) = std::path::Path::new(path).parent() {
+                                                        if !parent.as_os_str().is_empty() {
+                                                            if let Err(e) = std::fs::create_dir_all(parent) {
+                                                                eprintln!("--screenshot-out-file: failed to create parent dir {}: {e}", parent.display());
+                                                                dir_ok = false;
+                                                                screenshot_write_failed = true;
+                                                            }
+                                                        }
+                                                    }
+                                                    if dir_ok {
+                                                        match std::fs::write(path, &bytes) {
+                                                            Ok(()) => wrote_screenshot = Some(path.clone()),
+                                                            Err(e) => {
+                                                                eprintln!("--screenshot-out-file: failed to write {path}: {e}");
+                                                                screenshot_write_failed = true;
+                                                            }
+                                                        }
                                                     }
                                                 }
                                                 Err(e) => {
                                                     eprintln!("--screenshot-out-file: base64 decode failed: {e}");
+                                                    screenshot_write_failed = true;
                                                 }
                                             }
+                                            break;
+                                        } else if opts.no_base64 {
+                                            image_omitted = true;
+                                            continue;
                                         } else {
-                                            // Stash for the structuredContent merge below.
                                             image_b64 = Some((b64, mime));
                                         }
                                     }
                                 }
                             }
                         }
-                        let with_text = call_keeps_text(tool, json_args.as_ref());
-                        if let Some(out) =
-                            render_call_stdout(&result, image_b64, text_only, with_text)
+                        if screenshot_out_file.is_some()
+                            && wrote_screenshot.is_none()
+                            && !screenshot_write_failed
+                            && !is_error
                         {
+                            eprintln!(
+                                "warning: --screenshot-out-file was given, but `{tool}` returned no image content."
+                            );
+                        }
+                        let with_text = call_keeps_text(tool, json_args.as_ref());
+                        let out = if !text_only && result.get("structuredContent").is_some() {
+                            let mut obj = result.get("structuredContent").unwrap().clone();
+                            if let serde_json::Value::Object(ref mut map) = obj {
+                                if let Some((b64, mime)) = image_b64 {
+                                    map.insert("screenshot_png_b64".into(), serde_json::Value::String(b64));
+                                    map.insert("screenshot_mime_type".into(), serde_json::Value::String(mime));
+                                } else if image_omitted {
+                                    map.insert("screenshot_omitted".into(), serde_json::Value::Bool(true));
+                                }
+                                if let Some(path) = wrote_screenshot {
+                                    map.insert("screenshot_out_file".into(), serde_json::Value::String(path));
+                                }
+                            }
+                            let mut rendered = if opts.compact {
+                                compact_json_value(&mut obj);
+                                serde_json::to_string(&obj).unwrap_or_else(|_| obj.to_string())
+                            } else {
+                                serde_json::to_string_pretty(&obj).unwrap_or_else(|_| obj.to_string())
+                            };
+                            if with_text {
+                                if let Some(content) = result.get("content").and_then(serde_json::Value::as_array) {
+                                    let texts: Vec<&str> = content
+                                        .iter()
+                                        .filter(|item| item.get("type").and_then(|v| v.as_str()) == Some("text"))
+                                        .filter_map(|item| item.get("text").and_then(|v| v.as_str()))
+                                        .collect();
+                                    if !texts.is_empty() {
+                                        rendered.push('\n');
+                                        rendered.push_str(&texts.join("\n"));
+                                    }
+                                }
+                            }
+                            Some(rendered)
+                        } else {
+                            render_call_stdout(&result, image_b64, text_only, with_text)
+                        };
+                        if let Some(out) = out {
                             println!("{out}");
                         }
                         if is_error {
@@ -5331,10 +5573,19 @@ fn cli_docs_literal() -> serde_json::Value {
                     {"name":"json-args","help":"JSON object for the tool input schema. If omitted, stdin is read when piped.","type":"String","is_optional":true}
                 ],
                 "options": [
-                    {"name":"screenshot-out-file","short_name":null,"help":"Write the first image content block from the response to this path.","type":"Path","default_value":null,"is_optional":true},
+                    {"name":"screenshot-out-file","short_name":null,"help":"Write the first image content block from the response to this path (auto-requests observe.include_screenshot on run_steps).","type":"Path","default_value":null,"is_optional":true},
+                    {"name":"session","short_name":null,"help":"Inject session label into tool args when omitted (fallback: CUA_DRIVER_SESSION).","type":"String","default_value":null,"is_optional":true},
+                    {"name":"grid-step","short_name":null,"help":"Pixel spacing for --grid ruler lines (default 100, min 25).","type":"Number","default_value":100,"is_optional":true},
                     {"name":"socket","short_name":null,"help":"Override the daemon socket or named-pipe path.","type":"String","default_value":null,"is_optional":true}
                 ],
-                "flags": [{"name":"text","short_name":null,"help":"Print the result's text content instead of its structured JSON, for tools whose output is text (for example get_guide).","default_value":false}],
+                "flags": [
+                    {"name":"auto-serve","short_name":null,"help":"Automatically start cua-driver serve in the background if not running (fallback: CUA_DRIVER_AUTO_SERVE=1).","default_value":false},
+                    {"name":"grid","short_name":null,"help":"Overlay a coordinate ruler grid onto --screenshot-out-file.","default_value":false},
+                    {"name":"som","short_name":null,"help":"Overlay Set-of-Mark [N] bounding boxes onto --screenshot-out-file.","default_value":false},
+                    {"name":"compact","short_name":null,"help":"Emit compact single-line JSON with noisy diagnostic keys stripped.","default_value":false},
+                    {"name":"no-base64","short_name":null,"help":"Omit raw screenshot_png_b64 blobs when no --screenshot-out-file is passed.","default_value":false},
+                    {"name":"text","short_name":null,"help":"Print the result's text content instead of its structured JSON, for tools whose output is text (for example get_guide).","default_value":false}
+                ],
                 "subcommands": no_subcommands
             },
             {
@@ -8151,5 +8402,73 @@ mod tests {
                 "subcommand missing args[]: {entry}"
             );
         }
+    }
+
+    #[test]
+    fn apply_call_session_injects_only_when_absent_or_blank() {
+        let mut missing = serde_json::json!({"pid": 1});
+        super::apply_call_session(&mut missing, Some("demo"));
+        assert_eq!(missing["session"], "demo");
+
+        let mut blank = serde_json::json!({"session": "   "});
+        super::apply_call_session(&mut blank, Some("demo"));
+        assert_eq!(blank["session"], "demo");
+
+        let mut explicit = serde_json::json!({"session": "keep-me"});
+        super::apply_call_session(&mut explicit, Some("demo"));
+        assert_eq!(explicit["session"], "keep-me");
+    }
+
+    #[test]
+    fn prepare_args_for_screenshot_out_handles_run_steps_and_som() {
+        let mut plain = serde_json::json!({"steps": []});
+        super::prepare_args_for_screenshot_out("run_steps", &mut plain, false);
+        assert_eq!(plain["observe"]["include_screenshot"], true);
+        assert!(plain["observe"].get("since").is_none());
+
+        let mut with_som = serde_json::json!({"steps": [], "observe": {}});
+        super::prepare_args_for_screenshot_out("run_steps", &mut with_som, true);
+        assert_eq!(with_som["observe"]["include_screenshot"], true);
+        assert_eq!(with_som["observe"]["since"], serde_json::Value::Null);
+
+        let mut keep_since =
+            serde_json::json!({"steps": [], "observe": {"since": "s00000001", "include_screenshot": false}});
+        super::prepare_args_for_screenshot_out("run_steps", &mut keep_since, true);
+        assert_eq!(keep_since["observe"]["include_screenshot"], false);
+        assert_eq!(keep_since["observe"]["since"], "s00000001");
+
+        let mut read = serde_json::json!({"pid": 42, "window_id": 7});
+        super::prepare_args_for_screenshot_out("get_window_state", &mut read, false);
+        assert_eq!(read["include_screenshot"], true);
+    }
+
+    #[test]
+    fn compact_json_value_strips_noisy_keys_recursively() {
+        let mut payload = serde_json::json!({
+            "ok": true,
+            "timeout_ms": 2000,
+            "ui_tree_revision": 123,
+            "observation": {
+                "state": {
+                    "snapshot_id": "s1",
+                    "bounds_complete": true,
+                    "elements_complete": true,
+                    "tree_markdown_bounds": "cx,cy",
+                    "screenshot_mime_type": "image/png",
+                    "screenshot_frame_valid": true
+                }
+            }
+        });
+        super::compact_json_value(&mut payload);
+        assert_eq!(payload["ok"], true);
+        assert!(payload.get("timeout_ms").is_none());
+        assert!(payload.get("ui_tree_revision").is_none());
+        let st = &payload["observation"]["state"];
+        assert_eq!(st["snapshot_id"], "s1");
+        assert!(st.get("bounds_complete").is_none());
+        assert!(st.get("elements_complete").is_none());
+        assert!(st.get("tree_markdown_bounds").is_none());
+        assert!(st.get("screenshot_mime_type").is_none());
+        assert!(st.get("screenshot_frame_valid").is_none());
     }
 }

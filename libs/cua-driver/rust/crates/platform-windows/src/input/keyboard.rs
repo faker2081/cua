@@ -1408,6 +1408,7 @@ impl InputQueueAttachment {
             return UnitRead::Short(sent);
         }
         let deadline = Instant::now() + timeout;
+        let mut spins: u32 = 0;
         loop {
             let state = unsafe { GetKeyState(DRAIN_SENTINEL_VK.0 as i32) };
             if self.read_by_target((state & 1) != before && state >= 0) {
@@ -1416,7 +1417,12 @@ impl InputQueueAttachment {
             if Instant::now() >= deadline {
                 return UnitRead::Stalled;
             }
-            self.idle(Duration::ZERO);
+            if spins < 8 {
+                spins += 1;
+                self.idle(Duration::ZERO);
+            } else {
+                self.idle(Duration::from_millis(2));
+            }
         }
     }
 }

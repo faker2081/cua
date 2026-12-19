@@ -28,10 +28,17 @@ pub enum Agent {
     Codex,
     Cursor,
     Droid,
+    Antigravity,
 }
 
 impl Agent {
-    pub const ALL: [Agent; 4] = [Agent::Claude, Agent::Codex, Agent::Cursor, Agent::Droid];
+    pub const ALL: [Agent; 5] = [
+        Agent::Claude,
+        Agent::Codex,
+        Agent::Cursor,
+        Agent::Droid,
+        Agent::Antigravity,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -39,6 +46,7 @@ impl Agent {
             Agent::Codex => "Codex",
             Agent::Cursor => "Cursor",
             Agent::Droid => "Factory Droid",
+            Agent::Antigravity => "Antigravity",
         }
     }
 
@@ -48,17 +56,18 @@ impl Agent {
             Agent::Codex => "codex",
             Agent::Cursor => "cursor",
             Agent::Droid => "droid",
+            Agent::Antigravity => "antigravity",
         }
     }
 
     /// The agent's id in `cua-agent-setup`, whose `configure_mcp` Cua Spaces'
-    /// Set up runs. Droid is not in its registry.
+    /// Set up runs. Droid and Antigravity are not in its registry.
     fn setup_id(self) -> Option<&'static str> {
         match self {
             Agent::Claude => Some("claude-code"),
             Agent::Codex => Some("codex"),
             Agent::Cursor => Some("cursor"),
-            Agent::Droid => None,
+            Agent::Droid | Agent::Antigravity => None,
         }
     }
 
@@ -69,6 +78,7 @@ impl Agent {
             "codex" => Some(Agent::Codex),
             "cursor" => Some(Agent::Cursor),
             "droid" | "factory" => Some(Agent::Droid),
+            "antigravity" | "agy" => Some(Agent::Antigravity),
             _ => None,
         }
     }
@@ -180,7 +190,8 @@ impl AgentResult {
     /// the server has the name that step writes (a legacy-named one would be
     /// left beside the new entry).
     fn replaceable(&self) -> bool {
-        self.agent.setup_id().is_some() && self.server == SERVER_NAME
+        (self.agent.setup_id().is_some() || self.agent == Agent::Antigravity)
+            && self.server == SERVER_NAME
     }
 
     /// Points the agent's `cua-driver` server at `bin` with
@@ -190,6 +201,53 @@ impl AgentResult {
     /// `cua-spaces` entry alone. Anything but a replaceable other driver is
     /// returned as is.
     fn replace(self, env: &Env, bin: &str, dry_run: bool) -> AgentResult {
+        if self.agent == Agent::Antigravity
+            && self.status == Status::OtherDriver
+            && self.replaceable()
+        {
+            if dry_run {
+                return AgentResult {
+                    status: Status::WouldReplace,
+                    ..self
+                };
+            }
+            let dir = env.antigravity_config_dir();
+            let path = dir.join("mcp_config.json");
+            let existing = match std::fs::read_to_string(&path) {
+                Ok(t) => Some(t),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    return AgentResult::failed(
+                        self.agent,
+                        format!("could not read mcp_config.json: {e}"),
+                    )
+                }
+            };
+            let replaced = match replace_mcp_json(existing.as_deref(), bin) {
+                Ok(text) => text,
+                Err(e) => return AgentResult::failed(self.agent, e),
+            };
+            let write = || -> std::io::Result<()> {
+                std::fs::create_dir_all(&dir)?;
+                if let Some(orig) = existing.as_deref() {
+                    let backup = dir.join("mcp_config.json.cua-backup-1");
+                    std::fs::write(&backup, orig)?;
+                }
+                let tmp = dir.join("mcp_config.json.cua-driver-tmp");
+                std::fs::write(&tmp, replaced)?;
+                std::fs::rename(&tmp, &path)
+            };
+            return match write() {
+                Ok(()) => AgentResult {
+                    status: Status::Replaced,
+                    ..self
+                },
+                Err(e) => AgentResult::failed(
+                    self.agent,
+                    format!("could not write mcp_config.json: {e}"),
+                ),
+            };
+        }
         let id = match self.agent.setup_id() {
             Some(id) if self.status == Status::OtherDriver && self.replaceable() => id,
             _ => return self,
@@ -374,6 +432,10 @@ impl Env {
         self.home.join(".factory")
     }
 
+    fn antigravity_config_dir(&self) -> PathBuf {
+        self.home.join(".gemini").join("config")
+    }
+
     fn installed(&self, agent: Agent) -> Option<PathBuf> {
         match agent {
             Agent::Claude => self.find_on_path("claude"),
@@ -388,6 +450,16 @@ impl Env {
             Agent::Droid => self
                 .find_on_path("droid")
                 .or_else(|| self.factory_dir().is_dir().then(|| self.factory_dir())),
+            Agent::Antigravity => {
+                if self.antigravity_config_dir().is_dir()
+                    || self.home.join(".gemini").join("antigravity").is_dir()
+                    || self.home.join(".gemini").join("antigravity-cli").is_dir()
+                {
+                    Some(self.antigravity_config_dir())
+                } else {
+                    self.find_on_path("agy")
+                }
+            }
         }
     }
 }
@@ -496,6 +568,32 @@ pub fn merge_mcp_json(existing: Option<&str>, bin: &str) -> Result<Option<String
     let mut out = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
     out.push('\n');
     Ok(Some(out))
+}
+
+/// Overwrite `mcpServers.cua-driver` with this driver while keeping every other
+/// top-level key and server intact (used by `--replace` for Antigravity).
+pub fn replace_mcp_json(existing: Option<&str>, bin: &str) -> Result<String, String> {
+    let mut root = match existing.map(str::trim).filter(|t| !t.is_empty()) {
+        None => serde_json::json!({}),
+        Some(text) => serde_json::from_str::<serde_json::Value>(text)
+            .map_err(|e| format!("mcp.json is not valid JSON ({e}); left unchanged"))?,
+    };
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| "mcp.json is not a JSON object; left unchanged".to_owned())?;
+    let servers = obj
+        .entry("mcpServers")
+        .or_insert_with(|| serde_json::json!({}));
+    let servers = servers
+        .as_object_mut()
+        .ok_or_else(|| "mcp.json has an unexpected mcpServers value; left unchanged".to_owned())?;
+    servers.insert(
+        SERVER_NAME.to_owned(),
+        serde_json::json!({ "command": bin, "args": ["mcp"], "type": "stdio" }),
+    );
+    let mut out = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    out.push('\n');
+    Ok(out)
 }
 
 /// The result for an `mcp.json` that already lists the server.
@@ -652,6 +750,44 @@ fn connect_droid(env: &Env, bin: &str, tools: &serde_json::Value, dry_run: bool)
     AgentResult::new(Agent::Droid, Status::Connected)
 }
 
+// ── Antigravity ───────────────────────────────────────────────────────────
+
+fn connect_antigravity(env: &Env, bin: &str, dry_run: bool) -> AgentResult {
+    let dir = env.antigravity_config_dir();
+    let path = dir.join("mcp_config.json");
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return AgentResult::failed(
+                Agent::Antigravity,
+                format!("could not read mcp_config.json: {e}"),
+            )
+        }
+    };
+    let merged = match merge_mcp_json(existing.as_deref(), bin) {
+        Ok(None) => return already(Agent::Antigravity, existing.as_deref(), bin),
+        Ok(Some(text)) => text,
+        Err(e) => return AgentResult::failed(Agent::Antigravity, e),
+    };
+    if dry_run {
+        return AgentResult::new(Agent::Antigravity, Status::WouldConnect);
+    }
+    let write = || -> std::io::Result<()> {
+        std::fs::create_dir_all(&dir)?;
+        let tmp = dir.join("mcp_config.json.cua-driver-tmp");
+        std::fs::write(&tmp, merged)?;
+        std::fs::rename(&tmp, &path)
+    };
+    match write() {
+        Ok(()) => AgentResult::new(Agent::Antigravity, Status::Connected),
+        Err(e) => AgentResult::failed(
+            Agent::Antigravity,
+            format!("could not write mcp_config.json: {e}"),
+        ),
+    }
+}
+
 // ── Orchestration ─────────────────────────────────────────────────────────
 
 /// Connect each of `agents` (every known agent when empty). `tools` is the
@@ -666,21 +802,28 @@ pub fn connect_agents(
     dry_run: bool,
     replace: bool,
 ) -> Vec<AgentResult> {
-    let list: Vec<Agent> = if agents.is_empty() {
-        Agent::ALL.to_vec()
-    } else {
+    let explicit = !agents.is_empty();
+    let list: Vec<Agent> = if explicit {
         agents.to_vec()
+    } else {
+        Agent::ALL.to_vec()
     };
     list.into_iter()
         .map(|agent| {
-            let Some(cli) = env.installed(agent) else {
-                return AgentResult::new(agent, Status::NotInstalled);
-            };
-            let result = match agent {
-                Agent::Claude => connect_claude(env, &cli, bin, dry_run),
-                Agent::Codex => connect_codex(env, &cli, bin, dry_run),
-                Agent::Cursor => connect_cursor(env, bin, dry_run),
-                Agent::Droid => connect_droid(env, bin, tools, dry_run),
+            let detected = env.installed(agent);
+            let result = if agent == Agent::Antigravity && (detected.is_some() || explicit) {
+                connect_antigravity(env, bin, dry_run)
+            } else {
+                let Some(cli) = detected else {
+                    return AgentResult::new(agent, Status::NotInstalled);
+                };
+                match agent {
+                    Agent::Claude => connect_claude(env, &cli, bin, dry_run),
+                    Agent::Codex => connect_codex(env, &cli, bin, dry_run),
+                    Agent::Cursor => connect_cursor(env, bin, dry_run),
+                    Agent::Droid => connect_droid(env, bin, tools, dry_run),
+                    Agent::Antigravity => connect_antigravity(env, bin, dry_run),
+                }
             };
             if replace {
                 result.replace(env, bin, dry_run)
@@ -723,7 +866,7 @@ pub fn run_connect(
             Some(_) => {}
             None => {
                 eprintln!(
-                    "cua-driver connect: unknown agent '{name}'. Use claude, codex, cursor or droid, \
+                    "cua-driver connect: unknown agent '{name}'. Use claude, codex, cursor, droid or antigravity, \
                      or `cua-driver mcp-config --client {name}` for other agents."
                 );
                 std::process::exit(2);
@@ -785,7 +928,7 @@ pub fn run_connect(
             println!("{}", r.line());
         }
         if results.iter().all(|r| r.status == Status::NotInstalled) {
-            println!("Cua Driver is installed. When you install Claude Code, Codex, Cursor or Factory Droid, run: cua-driver connect");
+            println!("Cua Driver is installed. When you install Claude Code, Codex, Cursor, Factory Droid or Antigravity, run: cua-driver connect");
         }
     }
     if exit_failed(&results) {
@@ -955,6 +1098,12 @@ mod tests {
             std::fs::create_dir_all(f.env.home.join(dir)).unwrap();
             std::fs::write(f.env.home.join(dir).join("mcp.json"), &entry).unwrap();
         }
+        std::fs::create_dir_all(f.env.home.join(".gemini/config")).unwrap();
+        std::fs::write(
+            f.env.home.join(".gemini/config/mcp_config.json"),
+            &entry,
+        )
+        .unwrap();
         for dry_run in [true, false] {
             let r = connect_agents(&f.env, &[], ours, &droid_tools(), dry_run, false);
             for agent in Agent::ALL {
@@ -1338,12 +1487,14 @@ mod tests {
         fake_cli(&f, "codex", "exit 0");
         std::fs::create_dir_all(f.env.home.join(".cursor")).unwrap();
         std::fs::create_dir_all(f.env.home.join(".factory")).unwrap();
+        std::fs::create_dir_all(f.env.home.join(".gemini/config")).unwrap();
         let r = connect_agents(&f.env, &[], "/b/cua-driver", &droid_tools(), true, false);
         assert!(r.iter().all(|r| r.status == Status::WouldConnect));
         assert_eq!(calls(&f), "");
         assert!(!f.env.home.join(".cursor/mcp.json").exists());
         assert!(!f.env.home.join(".factory/mcp.json").exists());
         assert!(!f.env.home.join(".factory/settings.json").exists());
+        assert!(!f.env.home.join(".gemini/config/mcp_config.json").exists());
     }
 
     #[cfg(unix)]
@@ -1386,5 +1537,115 @@ mod tests {
         );
         assert_eq!(r.len(), 1);
         assert!(!calls(&f).contains("claude"));
+    }
+
+    #[test]
+    fn antigravity_connects_preserves_other_servers_and_is_idempotent() {
+        let f = fixture();
+        let cfg_dir = f.env.home.join(".gemini").join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join("mcp_config.json"),
+            r#"{"mcpServers":{"other":{"command":"node","args":["s.js"]}}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(Agent::parse("antigravity"), Some(Agent::Antigravity));
+        assert_eq!(Agent::parse("agy"), Some(Agent::Antigravity));
+
+        let dry = connect_agents(
+            &f.env,
+            &[Agent::Antigravity],
+            "/b/cua-driver",
+            &no_tools(),
+            true,
+            false,
+        );
+        assert_eq!(by(&dry, Agent::Antigravity).status, Status::WouldConnect);
+
+        let first = connect_agents(
+            &f.env,
+            &[Agent::Antigravity],
+            "/b/cua-driver",
+            &no_tools(),
+            false,
+            false,
+        );
+        assert_eq!(by(&first, Agent::Antigravity).status, Status::Connected);
+
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(cfg_dir.join("mcp_config.json")).unwrap())
+                .unwrap();
+        assert_eq!(json["mcpServers"]["other"]["command"], "node");
+        assert_eq!(json["mcpServers"]["cua-driver"]["command"], "/b/cua-driver");
+        assert_eq!(json["mcpServers"]["cua-driver"]["args"][0], "mcp");
+
+        let second = connect_agents(
+            &f.env,
+            &[Agent::Antigravity],
+            "/b/cua-driver",
+            &no_tools(),
+            false,
+            false,
+        );
+        assert_eq!(by(&second, Agent::Antigravity).status, Status::AlreadyConnected);
+    }
+
+    #[test]
+    fn antigravity_explicit_creates_config_dir_even_when_missing() {
+        let f = fixture();
+        let r = connect_agents(
+            &f.env,
+            &[Agent::Antigravity],
+            "/b/cua-driver",
+            &no_tools(),
+            false,
+            false,
+        );
+        assert_eq!(by(&r, Agent::Antigravity).status, Status::Connected);
+        assert!(f.env.home.join(".gemini/config/mcp_config.json").is_file());
+    }
+
+    #[test]
+    fn antigravity_replace_switches_other_driver_and_preserves_other_servers() {
+        let f = fixture();
+        let cfg_dir = f.env.home.join(".gemini").join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let ours = f.bin_dir.join("cua-driver");
+        std::fs::write(&ours, "").unwrap();
+        let ours = ours.to_str().unwrap();
+        let other_cfg = serde_json::json!({
+            "theme": "dark",
+            "mcpServers": {
+                "cua-driver": { "command": SPACES_DRIVER, "args": ["mcp", "--embedded"] },
+                "other": { "command": "node", "args": ["x.js"] }
+            }
+        })
+        .to_string();
+        std::fs::write(cfg_dir.join("mcp_config.json"), &other_cfg).unwrap();
+
+        let preview = connect_agents(&f.env, &[Agent::Antigravity], ours, &no_tools(), true, true);
+        assert_eq!(by(&preview, Agent::Antigravity).status, Status::WouldReplace);
+        assert_eq!(
+            std::fs::read_to_string(cfg_dir.join("mcp_config.json")).unwrap(),
+            other_cfg
+        );
+
+        let replaced = connect_agents(&f.env, &[Agent::Antigravity], ours, &no_tools(), false, true);
+        assert_eq!(by(&replaced, Agent::Antigravity).status, Status::Replaced);
+        assert_eq!(
+            by(&replaced, Agent::Antigravity).line(),
+            format!("Antigravity: switched to this Cua Driver from {SPACES_DRIVER}")
+        );
+        assert!(cfg_dir.join("mcp_config.json.cua-backup-1").is_file());
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(cfg_dir.join("mcp_config.json")).unwrap())
+                .unwrap();
+        assert_eq!(json["theme"], "dark");
+        assert_eq!(json["mcpServers"]["other"]["command"], "node");
+        assert_eq!(json["mcpServers"]["cua-driver"]["command"], ours);
+
+        let again = connect_agents(&f.env, &[Agent::Antigravity], ours, &no_tools(), false, true);
+        assert_eq!(by(&again, Agent::Antigravity).status, Status::AlreadyConnected);
     }
 }

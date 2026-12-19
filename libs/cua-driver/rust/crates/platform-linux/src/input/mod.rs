@@ -5767,6 +5767,10 @@ impl<'a> BorrowedKeycodes<'a> {
         }
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.guards.is_empty()
+    }
+
     fn idle_left(&self) -> Duration {
         self.last_key.map_or(Duration::ZERO, |at| {
             SPARE_KEYCODE_IDLE.saturating_sub(at.elapsed())
