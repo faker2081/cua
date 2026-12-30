@@ -433,15 +433,14 @@ pub async fn preview(driver: &Driver, window: u64) -> Result<Value> {
 }
 
 async fn read_preview(driver: &Driver, window: u64) -> Result<Option<Value>> {
-    let result = call(
-        driver,
-        "get_window_state",
-        json!({
-            "pid":driver.target.pid, "window_id":window, "session":"live-preview", "display_only":true,
-            "include_screenshot":true,"include_accessibility_tree":false,"max_image_dimension":1024
-        }),
-    )
-    .await?;
+    let mut args = json!({
+        "pid":driver.target.pid, "window_id":window, "session":"live-preview", "display_only":true,
+        "include_screenshot":true,"include_accessibility_tree":false,"max_image_dimension":1024
+    });
+    if let Some(format) = super::os::live_screenshot_format() {
+        args["screenshot_format"] = json!(format);
+    }
+    let result = call(driver, "get_window_state", args).await?;
     let data = structured(&result)?;
     ensure!(data["display_only"] == true, "preview unavailable");
     if result.images.is_empty() && !data["screenshot_error"].is_null() {

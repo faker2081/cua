@@ -450,10 +450,14 @@ impl Live {
         if tree.is_error || !tooltip(&structured(&tree)?, role, pid, parent, bounds) {
             return Ok(None);
         }
-        let image = call(&self.driver, "get_window_state", json!({
+        let mut preview_args = json!({
             "pid":pid, "window_id":popup, "session":"live-preview", "display_only":true,
             "include_accessibility_tree":false, "include_screenshot":true,"max_image_dimension":1024
-        })).await?;
+        });
+        if let Some(format) = os::live_screenshot_format() {
+            preview_args["screenshot_format"] = json!(format);
+        }
+        let image = call(&self.driver, "get_window_state", preview_args).await?;
         let data = structured(&image)?;
         if image.is_error
             || data["display_only"] != true

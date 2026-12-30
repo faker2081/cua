@@ -480,7 +480,7 @@ pub fn png_dimensions(data: &[u8]) -> Result<(u32, u32)> {
 fn encode_png_fast(bytes: &[u8], w: u32, h: u32, color: ColorType) -> Result<Vec<u8>> {
     use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
     let mut out = Vec::new();
-    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, PngFilterType::Sub)
+    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, PngFilterType::Adaptive)
         .write_image(bytes, w, h, color.into())?;
     Ok(out)
 }
@@ -506,8 +506,8 @@ pub fn bgra_to_rgba_frame(mut bgra: Vec<u8>, width: u32, height: u32) -> Result<
 
 /// Encode raw RGBA bytes (top-down, row-major) as a PNG.
 ///
-/// Uses the `image` crate's PNG encoder with fast compression and sub
-/// filtering to minimize screenshot latency while keeping output compact.
+/// Uses the `image` crate's PNG encoder with fast compression and adaptive
+/// filtering (matching `PngEncoder::new`) to balance speed and output size.
 ///
 /// Caller guarantees `rgba.len() == w * h * 4`.
 pub fn encode_rgba_to_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {

@@ -397,7 +397,9 @@ impl Tool for GetWindowStateTool {
                 "capture_mode": cua_driver_core::capture_mode::capture_mode_schema(),
                 "include_accessibility_tree":{"type":"boolean","description":"Default true — walk the UIA tree and return it (per `tree_format`) alongside the screenshot. Set false to SKIP the UIA walk entirely and return just the screenshot plus window metadata (window_bounds, app_name, window_title) — the capture-only path for a live window preview / picture-in-picture. Mirrors include_screenshot. Setting BOTH include_accessibility_tree:false AND include_screenshot:false is an error (nothing to return)."},
                 "include_screenshot":{"type":"boolean","description":"Default true — returns a grounding screenshot alongside the tree. Set false to skip the grab and return tree only (the cheap path for re-indexing before an element ax action)."},
-                "screenshot_out_file":{"type":"string","description":"When set, write the PNG to this file path instead of embedding base64 in the response. The structured output will contain `screenshot_file_path` instead."},
+                "screenshot_out_file":{"type":"string","description":"When set, write the screenshot (PNG, or JPEG with screenshot_format:\"jpeg\") to this file path instead of embedding base64 in the response. The structured output will contain `screenshot_file_path` instead."},
+                "screenshot_format":{"type":"string","enum":["png","jpeg"],"description":"Encoding of the returned screenshot. Default \"png\". \"jpeg\" is smaller, drops alpha, and mints no capture_id (capture_id-bound tools need a PNG read); pixel coordinates are unchanged."},
+                "screenshot_quality":{"type":"integer","minimum":1,"maximum":95,"description":"JPEG quality, 1-95, with screenshot_format:\"jpeg\" only. Default 85."},
                 "query":{"type":"string","description":"Optional case-insensitive substring; `a|b` matches either. Projects both tree_markdown and structured elements to matches plus ancestors while preserving original indices. Compare total_element_count with returned_element_count; elements_complete continues to describe the underlying unprojected walk. A query that matches nothing says `0 of N elements match`."},
                 "max_elements":{"type":"integer","minimum":1,"description":"Cap on the total number of UIA nodes walked. Truncates depth-first; markdown and structured elements truncate together. Default 250, or the saved get_window_state.max_elements (5 000 with full_output:true); the response states when the tree was cut. Raise it to read further into a large window. With query it caps the rows that match instead (default 5 000): rows that do not match cost nothing, and timeout_ms bounds the search."},
                 "max_depth":{"type":"integer","minimum":1,"description":"Cap on the UIA-tree walk depth. Anonymous Group/Pane/Custom wrappers (no name, value, automation id, help or action, such as Electron's nested divs) do not count toward it; the raw depth stays capped at 25. Omit for the default (25, or the saved get_window_state.max_depth on a read without query or full_output). Lower for deep menu / Electron trees."},
@@ -415,6 +417,24 @@ impl Tool for GetWindowStateTool {
             Ok(display_only) => display_only,
             Err(refusal) => return refusal,
         };
+        let encoding = match cua_driver_core::image_utils::ScreenshotEncoding::from_args(
+            "screenshot_format",
+            args.get("screenshot_format"),
+            "screenshot_quality",
+            args.get("screenshot_quality"),
+        ) {
+            Ok(encoding) => encoding,
+            Err(detail) => {
+                return ToolResult::error(format!("get_window_state: {detail}")).with_structured(
+                    json!({
+                        "code": "invalid_arguments",
+                        "tool": "get_window_state",
+                        "detail": detail,
+                    }),
+                );
+            }
+        };
+        let is_jpeg = encoding != cua_driver_core::image_utils::ScreenshotEncoding::Png;
         // Swift error wording 1:1.
         let pid = match args.get("pid").and_then(|v| v.as_i64()) {
             Some(v) => v as u32,
@@ -626,10 +646,7 @@ impl Tool for GetWindowStateTool {
                             u32::try_from(g.width) == Ok(native_w)
                                 && u32::try_from(g.height) == Ok(native_h)
                         });
-                        let (png, w, h) = captured.encode(
-                            max_dim,
-                            cua_driver_core::image_utils::ScreenshotEncoding::Png,
-                        )?;
+                        let (png, w, h) = captured.encode(max_dim, encoding)?;
                         // `screenshot_out_file` set (any mode) → write to disk and
                         // surface the path, never embed bytes. Otherwise (vision,
                         // no out_file) → embed base64.
@@ -865,7 +882,7 @@ impl Tool for GetWindowStateTool {
                 }
 
                 if let Some((b64_opt, file_path, w, h, native_w, native_h, png)) = screenshot_opt {
-                    let capture_id = if !observation_only {
+                    let capture_id = if !observation_only && !is_jpeg {
                         if let Some(bridge) = &state.capture_bridge {
                             let geometry = match crate::capture_admission::CaptureGeometry::new(
                                 w, h, native_w, native_h,
@@ -905,7 +922,12 @@ impl Tool for GetWindowStateTool {
                     // part when the image went to disk so the response is never
                     // empty on the capture-only path (which has no tree markdown).
                     if let Some(b64) = b64_opt {
-                        content.push(cua_driver_core::protocol::Content::image_png(b64));
+                        let image = if is_jpeg {
+                            cua_driver_core::protocol::Content::image_jpeg(b64)
+                        } else {
+                            cua_driver_core::protocol::Content::image_png(b64)
+                        };
+                        content.push(image);
                     } else if let Some(fp) = &file_path {
                         content.push(cua_driver_core::protocol::Content::text(format!(
                             "window_id={hwnd} pid={pid} size={w}x{h} screenshot written to {fp}"
@@ -922,7 +944,7 @@ impl Tool for GetWindowStateTool {
                     // Surface 7: mirror the MCP image part's `mimeType` onto
                     // the structured payload so consumers don't have to sniff
                     // magic bytes off the base64 to know the format.
-                    structured["screenshot_mime_type"] = json!("image/png");
+                    structured["screenshot_mime_type"] = json!(encoding.mime_type());
                     if let Some(capture_id) = capture_id {
                         structured["capture_id"] = json!(capture_id);
                     }
@@ -1139,6 +1161,41 @@ mod display_only_tests {
                     "display_only requires include_accessibility_tree:false"
                 ))
                 .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn screenshot_format_and_quality_are_advertised() {
+        let tool = GetWindowStateTool {
+            state: ToolState::new(None),
+        };
+        let props = &tool.def().input_schema["properties"];
+        assert_eq!(
+            props["screenshot_format"]["enum"],
+            serde_json::json!(["png", "jpeg"])
+        );
+        assert_eq!(props["screenshot_quality"]["minimum"], serde_json::json!(1));
+        assert_eq!(
+            props["screenshot_quality"]["maximum"],
+            serde_json::json!(95)
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_screenshot_format_or_quality_is_refused() {
+        let tool = GetWindowStateTool {
+            state: ToolState::new(None),
+        };
+        for args in [
+            serde_json::json!({"pid": 42, "window_id": 7, "screenshot_quality": 80}),
+            serde_json::json!({"pid": 42, "window_id": 7, "screenshot_format": "webp"}),
+        ] {
+            let result = tool.invoke(args).await;
+            assert_eq!(result.is_error, Some(true));
+            assert_eq!(
+                result.structured_content.as_ref().unwrap()["code"],
+                "invalid_arguments"
             );
         }
     }

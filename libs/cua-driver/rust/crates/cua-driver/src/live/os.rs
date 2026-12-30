@@ -82,3 +82,55 @@ pub fn menus(foreground: bool) -> bool {
         foreground
     }
 }
+
+/// Env override for live `computer` screenshot encoding (`jpeg` or `png`).
+pub const LIVE_FORMAT_ENV: &str = "CUA_DRIVER_LIVE_FORMAT";
+
+/// Screenshot encoding passed by live `computer` views and `Camera` previews.
+/// Both callers must agree so `Camera` anchor digests match unchanged frames.
+/// On Windows, defaults to `"jpeg"` (q=85) for faster encoding and smaller
+/// MCP payloads; set `CUA_DRIVER_LIVE_FORMAT=png` to force PNG.
+/// On Linux, `get_window_state` does not accept `screenshot_format`, so `None`.
+pub fn live_screenshot_format() -> Option<&'static str> {
+    resolve_live_screenshot_format(
+        cfg!(target_os = "windows"),
+        cfg!(target_os = "macos"),
+        std::env::var(LIVE_FORMAT_ENV).ok().as_deref(),
+    )
+}
+
+fn resolve_live_screenshot_format(
+    windows: bool,
+    macos: bool,
+    env: Option<&str>,
+) -> Option<&'static str> {
+    if !windows && !macos {
+        return None;
+    }
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("png") => None,
+        Some("jpeg" | "jpg") => Some("jpeg"),
+        _ if windows => Some("jpeg"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_live_screenshot_format;
+
+    #[test]
+    fn live_screenshot_format_defaults_and_overrides() {
+        assert_eq!(resolve_live_screenshot_format(true, false, None), Some("jpeg"));
+        assert_eq!(resolve_live_screenshot_format(true, false, Some("png")), None);
+        assert_eq!(resolve_live_screenshot_format(false, true, None), None);
+        assert_eq!(
+            resolve_live_screenshot_format(false, true, Some("jpeg")),
+            Some("jpeg")
+        );
+        assert_eq!(
+            resolve_live_screenshot_format(false, false, Some("jpeg")),
+            None
+        );
+    }
+}

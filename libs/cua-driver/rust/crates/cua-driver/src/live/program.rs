@@ -81,6 +81,9 @@ impl Turn {
         } else if self.image_only {
             args["include_accessibility_tree"] = json!(false);
         }
+        if let Some(format) = os::live_screenshot_format() {
+            args["screenshot_format"] = json!(format);
+        }
         args
     }
 }
