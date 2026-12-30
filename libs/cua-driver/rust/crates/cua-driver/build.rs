@@ -24,11 +24,38 @@ fn main() {
         embed_resource::compile("cua-driver.rc", embed_resource::NONE);
     }
 
+    #[cfg(not(target_os = "windows"))]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        compile_windows_resources_with_llvm_rc();
+    }
+
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
     emit_sdk_framework_search_path();
     emit_swift_runtime_link_args();
+}
+
+#[cfg(not(target_os = "windows"))]
+fn compile_windows_resources_with_llvm_rc() {
+    let manifest_dir = std::path::PathBuf::from(
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set by Cargo"),
+    );
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR is set"));
+    let res_path = out_dir.join("cua-driver.res");
+    println!("cargo:rerun-if-changed=cua-driver.rc");
+    println!("cargo:rerun-if-changed=cua-driver.manifest");
+    let status = std::process::Command::new("llvm-rc")
+        .arg("/FO")
+        .arg(&res_path)
+        .arg("cua-driver.rc")
+        .current_dir(&manifest_dir)
+        .status()
+        .expect("failed to invoke llvm-rc to embed Windows DPI manifest");
+    if !status.success() {
+        panic!("llvm-rc failed with status {status} while compiling cua-driver.rc");
+    }
+    println!("cargo:rustc-link-arg={}", res_path.display());
 }
 
 /// Embeds the source revision as `CUA_DRIVER_GIT_SHA` (read by `main` and

@@ -123,7 +123,11 @@ impl CursorConfig {
         motion_defaults::load_active();
         badge_mode::load_active();
         cursor_options::load_active();
-        Self::parse(&args[1..])
+        let mut cfg = Self::parse(&args[1..]);
+        if parse_no_overlay_env(std::env::var("CUA_DRIVER_NO_OVERLAY").ok().as_deref()) {
+            cfg.enabled = false;
+        }
+        cfg
     }
 
     pub fn parse(args: &[String]) -> Self {
@@ -212,6 +216,15 @@ pub struct CursorInstanceState {
     pub config: CursorInstanceConfig,
     pub x: Option<f64>,
     pub y: Option<f64>,
+}
+
+fn parse_no_overlay_env(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 /// Global registry of cursor instances, keyed by `cursor_id`.
@@ -580,5 +593,15 @@ mod pointer_tracking_tests {
                 .and_then(|cursor| cursor.x.zip(cursor.y)),
             Some((56.0, 78.0))
         );
+    }
+
+    #[test]
+    fn no_overlay_env_matches_truthy_values_only() {
+        for truthy in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(parse_no_overlay_env(Some(truthy)), "{truthy:?}");
+        }
+        for falsy in [None, Some(""), Some("0"), Some("false"), Some("no"), Some("off")] {
+            assert!(!parse_no_overlay_env(falsy), "{falsy:?}");
+        }
     }
 }

@@ -201,20 +201,22 @@ impl CapturedImage {
         let mut img = DynamicImage::ImageRgba8(buffer);
         if needs_resize(w, h, max_dim) {
             let (new_w, new_h) = resized_dimensions(w, h, max_dim);
-            img = img.resize(new_w, new_h, image::imageops::FilterType::Lanczos3);
+            img = img.resize(new_w, new_h, image::imageops::FilterType::CatmullRom);
         }
         let (out_w, out_h) = (img.width(), img.height());
-        let mut out = Vec::new();
-        match encoding {
+        let out = match encoding {
             ScreenshotEncoding::Png => {
-                img.write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Png)?;
+                let buf = img.into_rgba8();
+                encode_png_fast(buf.as_raw(), out_w, out_h, ColorType::Rgba8)?
             }
             ScreenshotEncoding::Jpeg { quality } => {
+                let mut out = Vec::new();
                 let rgb = img.to_rgb8();
                 let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
                 enc.encode(rgb.as_raw(), out_w, out_h, ColorType::Rgb8.into())?;
+                out
             }
-        }
+        };
         Ok((out, out_w, out_h))
     }
 }
@@ -298,9 +300,19 @@ pub fn resize_png_if_needed(png_bytes: &[u8], max_dim: u32) -> Result<Vec<u8>> {
         _ => bail!("unsupported color type for resize: {color:?}"),
     };
 
-    let resized = img.resize(new_w, new_h, image::imageops::FilterType::Lanczos3);
-    let mut out = Vec::new();
-    resized.write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Png)?;
+    let resized = img.resize(new_w, new_h, image::imageops::FilterType::CatmullRom);
+    let out = match resized {
+        DynamicImage::ImageRgba8(buf) => {
+            encode_png_fast(buf.as_raw(), buf.width(), buf.height(), ColorType::Rgba8)?
+        }
+        DynamicImage::ImageRgb8(buf) => {
+            encode_png_fast(buf.as_raw(), buf.width(), buf.height(), ColorType::Rgb8)?
+        }
+        other => {
+            let buf = other.to_rgba8();
+            encode_png_fast(buf.as_raw(), buf.width(), buf.height(), ColorType::Rgba8)?
+        }
+    };
     Ok(out)
 }
 
@@ -465,14 +477,37 @@ pub fn png_dimensions(data: &[u8]) -> Result<(u32, u32)> {
 
 // ── Raw RGBA → PNG (used by Windows + Linux capture paths) ────────────────
 
+fn encode_png_fast(bytes: &[u8], w: u32, h: u32, color: ColorType) -> Result<Vec<u8>> {
+    use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
+    let mut out = Vec::new();
+    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, PngFilterType::Sub)
+        .write_image(bytes, w, h, color.into())?;
+    Ok(out)
+}
+
+/// Convert a tightly packed BGRA8 pixel buffer into an [`RgbaFrame`] in place
+/// without allocating a second full-frame buffer.
+pub fn bgra_to_rgba_frame(mut bgra: Vec<u8>, width: u32, height: u32) -> Result<RgbaFrame> {
+    if bgra.len() as u64 != u64::from(width) * u64::from(height) * 4 {
+        bail!(
+            "bgra_to_rgba_frame: buffer size {} != w({width}) * h({height}) * 4",
+            bgra.len()
+        );
+    }
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2); // B ↔ R
+    }
+    Ok(RgbaFrame {
+        width,
+        height,
+        rgba: bgra,
+    })
+}
+
 /// Encode raw RGBA bytes (top-down, row-major) as a PNG.
 ///
-/// Uses the `image` crate's encoder rather than the hand-rolled
-/// uncompressed-PNG path that Windows + Linux previously carried — that
-/// path was a workspace-local optimization that traded ~5x larger output
-/// for less code, but the `image` crate's encoder is fast enough (it
-/// already ships in every consumer of `image`, no new code paths) and
-/// the smaller output saves more bytes downstream than the encode cost.
+/// Uses the `image` crate's PNG encoder with fast compression and sub
+/// filtering to minimize screenshot latency while keeping output compact.
 ///
 /// Caller guarantees `rgba.len() == w * h * 4`.
 pub fn encode_rgba_to_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
@@ -484,14 +519,7 @@ pub fn encode_rgba_to_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
     }
     // Encode the caller's slice directly instead of allocating a second
     // full-size pixel buffer for DynamicImage.
-    let mut out = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut out).write_image(
-        rgba,
-        w,
-        h,
-        ColorType::Rgba8.into(),
-    )?;
-    Ok(out)
+    encode_png_fast(rgba, w, h, ColorType::Rgba8)
 }
 
 /// Encode raw BGRA bytes (top-down, row-major) as a PNG.
@@ -531,6 +559,15 @@ mod tests {
             height,
             rgba,
         }
+    }
+
+    #[test]
+    fn bgra_to_rgba_frame_swaps_channels_in_place_and_validates_size() {
+        let frame = bgra_to_rgba_frame(vec![10, 20, 30, 255, 1, 2, 3, 128], 2, 1).unwrap();
+        assert_eq!(frame.width, 2);
+        assert_eq!(frame.height, 1);
+        assert_eq!(frame.rgba, vec![30, 20, 10, 255, 3, 2, 1, 128]);
+        assert!(bgra_to_rgba_frame(vec![0; 7], 2, 1).is_err());
     }
 
     #[test]

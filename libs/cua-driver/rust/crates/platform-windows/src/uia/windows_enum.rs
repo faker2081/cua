@@ -24,13 +24,15 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
-use windows::Win32::System::Variant::VT_BSTR;
+use windows::Win32::System::Variant::{VARIANT, VT_BSTR};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
-    IUIAutomationTogglePattern, TreeScope_Children, TreeScope_Subtree,
-    UIA_AcceleratorKeyPropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-    UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_ListItemControlTypeId,
-    UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_SplitButtonControlTypeId,
+    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition,
+    IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationTogglePattern,
+    TreeScope_Children, TreeScope_Element, TreeScope_Subtree, UIA_AcceleratorKeyPropertyId,
+    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_HyperlinkControlTypeId,
+    UIA_InvokePatternId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_NamePropertyId, UIA_RadioButtonControlTypeId, UIA_SplitButtonControlTypeId,
     UIA_TabItemControlTypeId, UIA_TogglePatternId, UIA_TreeItemControlTypeId, UIA_CONTROLTYPE_ID,
     UIA_PROPERTY_ID,
 };
@@ -432,9 +434,20 @@ fn probe_desktop_availability_unbounded() -> Result<(), String> {
 /// matters for canvases, panes, and custom-drawn surfaces where Invoke would
 /// fire `mousedown` at the element centre — losing the caller's pixel
 /// precision (see #1621).
-fn is_coord_independent_action(elem: &IUIAutomationElement) -> windows::core::Result<bool> {
-    let ct: UIA_CONTROLTYPE_ID = unsafe { elem.CurrentControlType() }?;
-    Ok(matches!(
+const COORD_INDEPENDENT_CONTROL_TYPES: &[UIA_CONTROLTYPE_ID] = &[
+    UIA_ButtonControlTypeId,
+    UIA_MenuItemControlTypeId,
+    UIA_HyperlinkControlTypeId,
+    UIA_TabItemControlTypeId,
+    UIA_ListItemControlTypeId,
+    UIA_CheckBoxControlTypeId,
+    UIA_RadioButtonControlTypeId,
+    UIA_SplitButtonControlTypeId,
+    UIA_TreeItemControlTypeId,
+];
+
+fn is_coord_independent_control_type(ct: UIA_CONTROLTYPE_ID) -> bool {
+    matches!(
         ct,
         UIA_ButtonControlTypeId
             | UIA_MenuItemControlTypeId
@@ -445,7 +458,42 @@ fn is_coord_independent_action(elem: &IUIAutomationElement) -> windows::core::Re
             | UIA_RadioButtonControlTypeId
             | UIA_SplitButtonControlTypeId
             | UIA_TreeItemControlTypeId
-    ))
+    )
+}
+
+unsafe fn coord_independent_condition(
+    uia: &IUIAutomation,
+) -> windows::core::Result<IUIAutomationCondition> {
+    let mut iter = COORD_INDEPENDENT_CONTROL_TYPES.iter();
+    let first = iter.next().expect("non-empty control type list");
+    let mut cond = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(first.0))?;
+    for ct in iter {
+        let next = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(ct.0))?;
+        cond = uia.CreateOrCondition(&cond, &next)?;
+    }
+    Ok(cond)
+}
+
+unsafe fn hit_test_cache_request(
+    uia: &IUIAutomation,
+) -> windows::core::Result<IUIAutomationCacheRequest> {
+    let cache_req = uia.CreateCacheRequest()?;
+    cache_req.SetTreeScope(TreeScope_Element)?;
+    cache_req.AddProperty(UIA_BoundingRectanglePropertyId)?;
+    cache_req.AddProperty(UIA_ControlTypePropertyId)?;
+    cache_req.AddPattern(UIA_InvokePatternId)?;
+    cache_req.AddPattern(UIA_ExpandCollapsePatternId)?;
+    Ok(cache_req)
+}
+
+unsafe fn accelerator_cache_request(
+    uia: &IUIAutomation,
+) -> windows::core::Result<IUIAutomationCacheRequest> {
+    let cache_req = uia.CreateCacheRequest()?;
+    cache_req.SetTreeScope(TreeScope_Element)?;
+    cache_req.AddProperty(UIA_AcceleratorKeyPropertyId)?;
+    cache_req.AddProperty(UIA_NamePropertyId)?;
+    Ok(cache_req)
 }
 
 fn point_pattern_available<T>(
@@ -520,17 +568,24 @@ fn try_invoke_in_window_at_point_unbounded(
                 return Unavailable;
             }
         };
-        let cond = match uia.CreateTrueCondition() {
+        let cond = match coord_independent_condition(&uia).or_else(|_| uia.CreateTrueCondition()) {
             Ok(c) => c,
             Err(e) => {
-                tracing::debug!(target: "click", "CreateTrueCondition failed: {e}");
+                tracing::debug!(target: "click", "CreateCondition failed: {e}");
                 return Unavailable;
             }
         };
-        let arr = match root.FindAll(TreeScope_Subtree, &cond) {
+        let cache_req = match hit_test_cache_request(&uia) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::debug!(target: "click", "CreateCacheRequest failed: {e}");
+                return Unavailable;
+            }
+        };
+        let arr = match root.FindAllBuildCache(TreeScope_Subtree, &cond, &cache_req) {
             Ok(a) => a,
             Err(e) => {
-                tracing::debug!(target: "click", "FindAll(Subtree) on 0x{hwnd:x} failed: {e}");
+                tracing::debug!(target: "click", "FindAllBuildCache(Subtree) on 0x{hwnd:x} failed: {e}");
                 return Unavailable;
             }
         };
@@ -538,7 +593,7 @@ fn try_invoke_in_window_at_point_unbounded(
             Ok(n) => n,
             Err(_) => return Unavailable,
         };
-        let mut best: Option<(IUIAutomationElement, i64)> = None;
+        let mut best: Option<(IUIAutomationElement, i64, bool)> = None;
         for i in 0..n {
             if cancelled.load(Ordering::Acquire) {
                 tracing::debug!(target: "click", "UIA hit-test scan cancelled at {i}/{n}");
@@ -548,31 +603,11 @@ fn try_invoke_in_window_at_point_unbounded(
                 Ok(e) => e,
                 Err(_) => return Unavailable,
             };
-            let rect = match elem.CurrentBoundingRectangle() {
+            let rect = match elem.CachedBoundingRectangle() {
                 Ok(r) => r,
                 Err(_) => return Unavailable,
             };
             if sx < rect.left || sx > rect.right || sy < rect.top || sy > rect.bottom {
-                continue;
-            }
-            // Accept elements that support EITHER InvokePattern OR
-            // ExpandCollapsePattern. Qt menu-bar items advertise both —
-            // Invoke does nothing on them, only Expand opens the submenu.
-            // (See FreeCAD finding 2026-05-21: clicking File menu via Invoke
-            // returned ✅ but the menu never opened.)
-            let has_invoke =
-                match point_pattern_available(elem.GetCurrentPattern(UIA_InvokePatternId)) {
-                    Ok(available) => available,
-                    Err(outcome) => return outcome,
-                };
-            let has_expand =
-                match point_pattern_available(elem.GetCurrentPattern(
-                    windows::Win32::UI::Accessibility::UIA_ExpandCollapsePatternId,
-                )) {
-                    Ok(available) => available,
-                    Err(outcome) => return outcome,
-                };
-            if !has_invoke && !has_expand {
                 continue;
             }
             // For coordinate-addressed clicks, only accept elements whose
@@ -588,21 +623,41 @@ fn try_invoke_in_window_at_point_unbounded(
             // have a single primary action whose location is the element
             // itself — Invoke is the right path for those. Everything
             // else falls through to PostMessage with the literal coords.
-            match is_coord_independent_action(&elem) {
-                Ok(true) => {}
-                Ok(false) => continue,
+            let ct = match elem.CachedControlType() {
+                Ok(ct) => ct,
                 Err(_) => return Unavailable,
+            };
+            if !is_coord_independent_control_type(ct) {
+                continue;
+            }
+            // Accept elements that support EITHER InvokePattern OR
+            // ExpandCollapsePattern. Qt menu-bar items advertise both —
+            // Invoke does nothing on them, only Expand opens the submenu.
+            // (See FreeCAD finding 2026-05-21: clicking File menu via Invoke
+            // returned ✅ but the menu never opened.)
+            let has_invoke =
+                match point_pattern_available(elem.GetCachedPattern(UIA_InvokePatternId)) {
+                    Ok(available) => available,
+                    Err(outcome) => return outcome,
+                };
+            let has_expand =
+                match point_pattern_available(elem.GetCachedPattern(UIA_ExpandCollapsePatternId)) {
+                    Ok(available) => available,
+                    Err(outcome) => return outcome,
+                };
+            if !has_invoke && !has_expand {
+                continue;
             }
             let w = (rect.right - rect.left).max(0) as i64;
             let h = (rect.bottom - rect.top).max(0) as i64;
             let area = w.saturating_mul(h);
             match &best {
-                None => best = Some((elem, area)),
-                Some((_, prev)) if area < *prev => best = Some((elem, area)),
+                None => best = Some((elem, area, has_expand)),
+                Some((_, prev, _)) if area < *prev => best = Some((elem, area, has_expand)),
                 _ => {}
             }
         }
-        let (winner, _) = match best {
+        let (winner, _, winner_has_expand) = match best {
             Some(b) => b,
             None => {
                 tracing::debug!(
@@ -622,13 +677,6 @@ fn try_invoke_in_window_at_point_unbounded(
         // submenu" — Invoke would be a no-op. Prefer ExpandCollapse.Expand
         // in that case. Pure-Invoke leaves (buttons, links, etc.) go
         // through Invoke as before.
-        let winner_has_expand = match point_pattern_available(
-            winner
-                .GetCurrentPattern(windows::Win32::UI::Accessibility::UIA_ExpandCollapsePatternId),
-        ) {
-            Ok(available) => available,
-            Err(outcome) => return outcome,
-        };
         if cancelled.load(Ordering::Acquire) {
             return Timeout;
         }
@@ -719,11 +767,16 @@ fn try_invoke_accelerator_in_window_unbounded(
             .ElementFromHandle(HWND(hwnd as *mut _))
             .with_context(|| format!("ElementFromHandle(0x{hwnd:x}) failed"))?;
         let cond = uia
-            .CreateTrueCondition()
-            .context("CreateTrueCondition failed")?;
+            .ControlViewCondition()
+            .or_else(|_| uia.CreateTrueCondition())
+            .context("ControlViewCondition / CreateTrueCondition failed")?;
+        let cache_req =
+            accelerator_cache_request(&uia).context("CreateCacheRequest failed")?;
         let arr = root
-            .FindAll(TreeScope_Subtree, &cond)
-            .with_context(|| format!("FindAll(TreeScope_Subtree) on 0x{hwnd:x} failed"))?;
+            .FindAllBuildCache(TreeScope_Subtree, &cond, &cache_req)
+            .with_context(|| {
+                format!("FindAllBuildCache(TreeScope_Subtree) on 0x{hwnd:x} failed")
+            })?;
         let count = arr.Length().unwrap_or(0);
         let mut matched_failure: Option<String> = None;
 
@@ -748,16 +801,14 @@ fn try_invoke_accelerator_in_window_unbounded(
             // Primary match: the UIA AcceleratorKey property — the conventional
             // place a WinUI / XAML control advertises its shortcut.
             let mut accelerator: Option<String> =
-                read_current_bstr(&elem, UIA_AcceleratorKeyPropertyId);
+                read_cached_bstr(&elem, UIA_AcceleratorKeyPropertyId);
             // Fallback match: many shipping XAML apps (e.g. modern Notepad)
             // don't set AcceleratorKey at all and instead encode the shortcut
             // in the visible element name as a parenthetical hint like
             // "Bold (Ctrl+B)". Scan the Name property for that pattern so
             // toolbar buttons remain reachable via hotkey.
             if accelerator.is_none() {
-                if let Some(name) =
-                    read_current_bstr(&elem, windows::Win32::UI::Accessibility::UIA_NamePropertyId)
-                {
+                if let Some(name) = read_cached_bstr(&elem, UIA_NamePropertyId) {
                     if let Some(extracted) = extract_shortcut_from_name(&name) {
                         accelerator = Some(extracted);
                     }
@@ -812,12 +863,12 @@ fn try_invoke_accelerator_in_window_unbounded(
     }
 }
 
-fn read_current_bstr(
+fn read_cached_bstr(
     element: &IUIAutomationElement,
     property_id: UIA_PROPERTY_ID,
 ) -> Option<String> {
     unsafe {
-        let variant = element.GetCurrentPropertyValue(property_id).ok()?;
+        let variant = element.GetCachedPropertyValue(property_id).ok()?;
         if variant.vt() == VT_BSTR {
             let s = variant.Anonymous.Anonymous.Anonymous.bstrVal.to_string();
             let trimmed = s.trim();
@@ -945,9 +996,9 @@ unsafe fn try_invoke_via_patterns(
 /// name. Returns the parenthesized accelerator string if one is present and
 /// contains a modifier-like token; otherwise `None`.
 fn extract_shortcut_from_name(name: &str) -> Option<String> {
-    let (open_idx, open_ch) = name.rmatch_indices(['(', '（']).next()?;
-    let rest = &name[open_idx + open_ch.len_utf8()..];
-    let close_ch = if open_ch == '(' { ')' } else { '）' };
+    let (open_idx, open_str) = name.rmatch_indices(['(', '（']).next()?;
+    let rest = &name[open_idx + open_str.len()..];
+    let close_ch = if open_str == "(" { ')' } else { '）' };
     let close_rel = rest.find(close_ch)?;
     let inner = rest[..close_rel].trim();
     if inner.is_empty() {
@@ -1276,5 +1327,25 @@ mod tests {
         assert!(matches!(recovered, Ok(42)));
         assert_eq!(starts.load(Ordering::Acquire), 2);
         assert_eq!(max_active.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn coord_independent_control_types_accept_clickable_controls_and_reject_containers() {
+        use windows::Win32::UI::Accessibility::{
+            UIA_CustomControlTypeId, UIA_DocumentControlTypeId, UIA_GroupControlTypeId,
+            UIA_ImageControlTypeId, UIA_PaneControlTypeId,
+        };
+        for ct in COORD_INDEPENDENT_CONTROL_TYPES {
+            assert!(is_coord_independent_control_type(*ct), "expected {ct:?}");
+        }
+        for ct in [
+            UIA_PaneControlTypeId,
+            UIA_DocumentControlTypeId,
+            UIA_CustomControlTypeId,
+            UIA_GroupControlTypeId,
+            UIA_ImageControlTypeId,
+        ] {
+            assert!(!is_coord_independent_control_type(ct), "rejected {ct:?}");
+        }
     }
 }

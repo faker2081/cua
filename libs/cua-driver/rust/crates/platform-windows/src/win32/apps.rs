@@ -95,6 +95,49 @@ pub fn process_package_identity(pid: u32) -> PackageIdentity {
     }
 }
 
+/// Look up the executable basename (e.g. `notepad.exe`) for a single PID
+/// without enumerating the entire process table. Falls back to
+/// [`list_processes`] if `OpenProcess` is denied (for example, protected
+/// processes).
+pub fn process_name_for_pid(pid: u32) -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let direct = unsafe {
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+            .ok()
+            .and_then(|process| {
+                let mut buf = [0u16; 1024];
+                let mut len = buf.len() as u32;
+                let ok = QueryFullProcessImageNameW(
+                    process,
+                    PROCESS_NAME_FORMAT(0),
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut len,
+                )
+                .is_ok();
+                let _ = CloseHandle(process);
+                if !ok || len == 0 {
+                    return None;
+                }
+                let full = String::from_utf16_lossy(&buf[..len as usize]);
+                full.rsplit(['\\', '/'])
+                    .next()
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+            })
+    };
+    direct.or_else(|| {
+        list_processes()
+            .into_iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.name)
+    })
+}
+
 fn decode_wstr(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len])
@@ -130,6 +173,17 @@ mod tests {
         assert_eq!(
             process_package_identity(std::process::id()),
             PackageIdentity::default()
+        );
+    }
+
+    #[test]
+    fn process_name_for_pid_matches_current_exe_basename() {
+        let exe = std::env::current_exe().expect("current_exe");
+        let expected = exe.file_name().expect("file_name").to_string_lossy();
+        let actual = process_name_for_pid(std::process::id()).expect("process_name_for_pid");
+        assert!(
+            actual.eq_ignore_ascii_case(&expected),
+            "expected {expected}, got {actual}"
         );
     }
 }

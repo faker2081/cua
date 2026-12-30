@@ -147,7 +147,7 @@ fn configure_startup_permission_mode(
 /// delegated to a detached, no-output worker after the child exits, so network
 /// latency is never added to the foreground command.
 fn maybe_wrap_finite_command() {
-    if telemetry::is_wrapped_cli_child() {
+    if telemetry::is_wrapped_cli_child() || !telemetry::is_enabled() {
         return;
     }
     let Some(command_name) = cli::finite_command_name_from_argv() else {
@@ -548,7 +548,10 @@ fn dispatch() -> i32 {
     // without starting the overlay or NSApplication. They create their own
     // tokio runtimes, so none of this runs inside one.
     let command = cli::parse_command();
-    if !telemetry::is_wrapped_cli_child() && !matches!(&command, cli::Command::Telemetry(_)) {
+    if !telemetry::is_wrapped_cli_child()
+        && telemetry::is_enabled()
+        && !matches!(&command, cli::Command::Telemetry(_))
+    {
         telemetry::spawn_first_run_registration_worker();
     }
     match command {

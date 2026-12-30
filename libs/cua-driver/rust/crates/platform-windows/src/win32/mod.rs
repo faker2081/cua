@@ -10,8 +10,8 @@ pub mod installed_apps;
 pub mod windows;
 
 pub use apps::{
-    list_descendants, list_processes, process_package_identity, related_processes, PackageIdentity,
-    ProcessInfo,
+    list_descendants, list_processes, process_name_for_pid, process_package_identity,
+    related_processes, PackageIdentity, ProcessInfo,
 };
 pub use installed_apps::{list_installed_apps, InstalledApp};
 pub(crate) use windows::{

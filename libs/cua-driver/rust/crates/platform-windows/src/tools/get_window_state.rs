@@ -462,12 +462,7 @@ impl Tool for GetWindowStateTool {
             window.width,
             window.height,
         ));
-        let app_name = tokio::task::spawn_blocking(move || {
-            crate::win32::list_processes()
-                .into_iter()
-                .find(|p| p.pid == pid)
-                .map(|p| p.name)
-        })
+        let app_name = tokio::task::spawn_blocking(move || crate::win32::process_name_for_pid(pid))
         .await
         .ok()
         .flatten();
@@ -622,17 +617,19 @@ impl Tool for GetWindowStateTool {
             // upstream agents saw an empty response with no signal.
             let mut frame = None;
             let (screenshot, screenshot_err, composited) = if do_shot {
-                match crate::capture::screenshot_window_bytes_with_source(hwnd) {
-                    Ok((raw, source, geometry)) => {
-                        let (native_w, native_h) = crate::capture::png_dimensions_pub(&raw)?;
+                match crate::capture::screenshot_window_image_with_source(hwnd) {
+                    Ok((captured, source, geometry)) => {
+                        let (native_w, native_h) = captured.dimensions()?;
                         // Preserve the exact source crop. DWM can inset both
                         // edges, and another HWND read can race a resize.
                         frame = geometry.filter(|g| {
                             u32::try_from(g.width) == Ok(native_w)
                                 && u32::try_from(g.height) == Ok(native_h)
                         });
-                        let png = crate::capture::resize_png_if_needed(&raw, max_dim)?;
-                        let (w, h) = crate::capture::png_dimensions_pub(&png)?;
+                        let (png, w, h) = captured.encode(
+                            max_dim,
+                            cua_driver_core::image_utils::ScreenshotEncoding::Png,
+                        )?;
                         // `screenshot_out_file` set (any mode) → write to disk and
                         // surface the path, never embed bytes. Otherwise (vision,
                         // no out_file) → embed base64.

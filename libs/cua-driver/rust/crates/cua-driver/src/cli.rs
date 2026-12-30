@@ -659,6 +659,7 @@ fn parse_live(args: &[String]) -> Option<Result<crate::live::Grant, Option<Strin
         match word {
             "-h" | "--help" => return Some(Err(None)),
             "--live" | "--direct" if mcp => {}
+            "--no-overlay" => {}
             "--foreground" => foreground = true,
             "--pid" => match words.next().map(str::parse::<i32>) {
                 Some(Ok(value @ 1..)) => pid = Some(value as u32),
